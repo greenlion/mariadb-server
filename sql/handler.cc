@@ -1481,6 +1481,9 @@ int ha_prepare(THD *thd)
   Ha_trx_info *ha_info= trans->ha_list;
   DBUG_ENTER("ha_prepare");
 
+  /* XA PREPARE never defers MDL_BACKUP_COMMIT, it covers the engine prepare */
+  DBUG_ASSERT(!thd->backup_commit_lock || thd->backup_commit_lock->ticket);
+
   if (ha_info)
   {
     for (; ha_info; ha_info= ha_info->next())

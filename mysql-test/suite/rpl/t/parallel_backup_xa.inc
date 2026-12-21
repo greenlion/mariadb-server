@@ -62,8 +62,12 @@ XA RECOVER;
     --let $rpl_allow_error=1
   }
   ROLLBACK;
---let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist WHERE state = "Waiting for backup lock"
---source include/wait_condition.inc
+# A failed XA COMMIT or ROLLBACK worker never asks for MDL_BACKUP_COMMIT
+if (!$slave_ooo_error)
+{
+  --let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist WHERE state = "Waiting for backup lock"
+  --source include/wait_condition.inc
+}
 --connection backup_slave
   --reap
   BACKUP STAGE END;

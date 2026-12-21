@@ -19,6 +19,7 @@
 #include "mariadb.h"
 #include "sql_class.h"
 #include "transaction.h"
+#include "rpl_rli.h"                            // rpl_group_info
 #include "my_cpu.h"
 #include <pfs_transaction_provider.h>
 #include <mysql/psi/mysql_transaction.h>
@@ -517,6 +518,14 @@ bool trans_xa_end(THD *thd)
 
    Note that the function sets thd->backup_lock on sucess. The caller needs
    to reset thd->backup_commit_lock before returning!
+
+   A parallel slave worker whose XA COMMIT or ROLLBACK is binlogged only
+   publishes the request: the binlog group commit leader takes the lock and
+   gives each such member a copy, see
+   MYSQL_BIN_LOG::trx_group_commit_backup_lock().
+   Any other worker statement, XA PREPARE included, takes the lock after the
+   wait for the prior commit, so the lock covers the engine prepare whatever
+   the order of the binlog and the engines in the transaction.
 */
 
 static bool trans_xa_get_backup_lock(THD *thd, MDL_request *mdl_request)
@@ -524,6 +533,17 @@ static bool trans_xa_get_backup_lock(THD *thd, MDL_request *mdl_request)
   DBUG_ASSERT(thd->backup_commit_lock == 0);
   MDL_REQUEST_INIT(mdl_request, MDL_key::BACKUP, "", "", MDL_BACKUP_COMMIT,
                    MDL_EXPLICIT);
+  if (thd->rgi_slave && thd->rgi_slave->is_parallel_exec)
+  {
+    if (tc_log == &mysql_bin_log && !thd->is_current_stmt_binlog_disabled() &&
+        thd->lex->sql_command != SQLCOM_XA_PREPARE)
+    {
+      thd->backup_commit_lock= mdl_request;     // not acquired yet
+      return 0;
+    }
+    if (thd->wait_for_prior_commit())
+      return 1;
+  }
   if (thd->mdl_context.acquire_lock(mdl_request,
                                     thd->variables.lock_wait_timeout))
     return 1;
@@ -535,7 +555,9 @@ static inline void trans_xa_release_backup_lock(THD *thd)
 {
   if (thd->backup_commit_lock)
   {
-    thd->mdl_context.release_lock(thd->backup_commit_lock->ticket);
+    /* A deferred request may end without a ticket */
+    if (thd->backup_commit_lock->ticket)
+      thd->mdl_context.release_lock(thd->backup_commit_lock->ticket);
     thd->backup_commit_lock= 0;
   }
 }
@@ -564,11 +586,12 @@ bool trans_xa_prepare(THD *thd)
   else
   {
     MDL_request mdl_request;
-    if (trans_xa_get_backup_lock(thd, &mdl_request) ||
+    bool lock_failed;
+    if ((lock_failed= trans_xa_get_backup_lock(thd, &mdl_request)) ||
         ha_prepare(thd))
     {
-      if (!mdl_request.ticket)
-        /* Failed to get the backup lock */
+      if (lock_failed)
+        /* Failed to get the backup lock, ha_prepare() rolls back itself */
         ha_rollback_trans(thd, TRUE);
       thd->variables.option_bits&= ~(OPTION_BEGIN | OPTION_BINLOG_THIS_TRX);
       thd->transaction->all.reset();
