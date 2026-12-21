@@ -1,0 +1,96 @@
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+--source include/have_innodb.inc
+# The test is not format specific, MIXED is required to optimize testing time
+--source include/have_binlog_format_mixed.inc
+--source include/master-slave.inc
+
+# The test proves a one-phase transaction of a parallel slave worker defers
+# MDL_BACKUP_COMMIT acqustion to the binlog group commit like a two-phase one.
+#
+# T1 (InnoDB, gtid domain 0) and T2 (MyISAM, domain 1) run in parallel.
+# T2 is one-phase: the binlog is its only read-write handlerton. It is
+# held after passing the pre-patch' lock acquiring point.
+# BACKUP STAGE BLOCK_COMMIT (B) runs then. T1 finds its lock when it
+# it leads a group and waits for B. T2 joins the group after that.
+# Were T2 holding the lock as before the patch a version of MDEV-42515
+# deadlock would take place: B -wait for-> T2, T2 -> T1 and T1 for B.
+
+--connection master
+CREATE TABLE ti (a INT PRIMARY KEY) ENGINE = innodb;
+CREATE TABLE tm (a INT PRIMARY KEY) ENGINE = myisam;
+--sync_slave_with_master
+
+--source include/stop_slave.inc
+# With the transactional gtid_slave_pos T2 would commit in two phases, as the
+# update of the table joins its transaction.
+SET STATEMENT sql_log_bin= 0 FOR ALTER TABLE mysql.gtid_slave_pos ENGINE=MyISAM;
+SET @old_parallel_threads= @@GLOBAL.slave_parallel_threads;
+SET @old_parallel_mode   = @@GLOBAL.slave_parallel_mode;
+SET @@global.slave_parallel_threads= 2;
+SET @@global.slave_parallel_mode   = 'conservative';
+
+--connection master
+SET @@gtid_domain_id= 0;
+INSERT INTO ti VALUES (1);
+SET @@gtid_domain_id= 1;
+INSERT INTO tm VALUES (1);
+SET @@gtid_domain_id= 0;
+--save_master_pos
+
+--echo # A local transaction locks out T1
+--connect (aux_t1,127.0.0.1,root,,test,$SLAVE_MYPORT,)
+BEGIN;
+INSERT INTO ti VALUES (1);
+
+--connection slave
+SET @@global.debug_dbug= "+d,hold_slave_one_phase_commit";
+--source include/start_slave.inc
+
+--echo # T2 is held before it binlogs
+SET debug_sync= 'now WAIT_FOR one_phase_held';
+
+--echo # B gets BLOCK_COMMIT at once: T2 holds no MDL_BACKUP_COMMIT
+--connect (backup_slave,127.0.0.1,root,,test,$SLAVE_MYPORT,)
+SET lock_wait_timeout= 5;
+BACKUP STAGE START;
+BACKUP STAGE BLOCK_COMMIT;
+
+--echo # Release T1. It leads a group and waits for B
+--connection aux_t1
+ROLLBACK;
+--disconnect aux_t1
+--connection slave
+--let $wait_condition= SELECT count(*) = 1 FROM information_schema.processlist WHERE state = "Waiting for backup lock"
+--source include/wait_condition.inc
+
+--echo # Release T2. It joins the group of T1
+SET debug_sync= 'now SIGNAL one_phase_go';
+SET debug_sync= 'now WAIT_FOR one_phase_queued';
+
+--connection backup_slave
+BACKUP STAGE END;
+--disconnect backup_slave
+
+--connection slave
+--sync_with_master
+SET debug_sync= 'RESET';
+
+--let $diff_tables= master:ti,slave:ti
+--source include/diff_tables.inc
+--let $diff_tables= master:tm,slave:tm
+--source include/diff_tables.inc
+
+--echo # Clean up.
+--source include/stop_slave.inc
+SET @@global.debug_dbug= "";
+SET STATEMENT sql_log_bin= 0 FOR ALTER TABLE mysql.gtid_slave_pos ENGINE=InnoDB;
+SET @@global.slave_parallel_threads= @old_parallel_threads;
+SET @@global.slave_parallel_mode   = @old_parallel_mode;
+--source include/start_slave.inc
+
+--connection master
+DROP TABLE ti, tm;
+--sync_slave_with_master
+
+--source include/rpl_end.inc

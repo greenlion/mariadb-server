@@ -1,0 +1,58 @@
+include/master-slave.inc
+[connection master]
+connection master;
+CREATE TABLE ti (a INT PRIMARY KEY) ENGINE = innodb;
+CREATE TABLE tm (a INT PRIMARY KEY) ENGINE = myisam;
+connection slave;
+include/stop_slave.inc
+SET STATEMENT sql_log_bin= 0 FOR ALTER TABLE mysql.gtid_slave_pos ENGINE=MyISAM;
+SET @old_parallel_threads= @@GLOBAL.slave_parallel_threads;
+SET @old_parallel_mode   = @@GLOBAL.slave_parallel_mode;
+SET @@global.slave_parallel_threads= 2;
+SET @@global.slave_parallel_mode   = 'conservative';
+connection master;
+SET @@gtid_domain_id= 0;
+INSERT INTO ti VALUES (1);
+SET @@gtid_domain_id= 1;
+INSERT INTO tm VALUES (1);
+SET @@gtid_domain_id= 0;
+# A local transaction locks out T1
+connect  aux_t1,127.0.0.1,root,,test,$SLAVE_MYPORT,;
+BEGIN;
+INSERT INTO ti VALUES (1);
+connection slave;
+SET @@global.debug_dbug= "+d,hold_slave_one_phase_commit";
+include/start_slave.inc
+# T2 is held before it binlogs
+SET debug_sync= 'now WAIT_FOR one_phase_held';
+# B gets BLOCK_COMMIT at once: T2 holds no MDL_BACKUP_COMMIT
+connect  backup_slave,127.0.0.1,root,,test,$SLAVE_MYPORT,;
+SET lock_wait_timeout= 5;
+BACKUP STAGE START;
+BACKUP STAGE BLOCK_COMMIT;
+# Release T1. It leads a group and waits for B
+connection aux_t1;
+ROLLBACK;
+disconnect aux_t1;
+connection slave;
+# Release T2. It joins the group of T1
+SET debug_sync= 'now SIGNAL one_phase_go';
+SET debug_sync= 'now WAIT_FOR one_phase_queued';
+connection backup_slave;
+BACKUP STAGE END;
+disconnect backup_slave;
+connection slave;
+SET debug_sync= 'RESET';
+include/diff_tables.inc [master:ti,slave:ti]
+include/diff_tables.inc [master:tm,slave:tm]
+# Clean up.
+include/stop_slave.inc
+SET @@global.debug_dbug= "";
+SET STATEMENT sql_log_bin= 0 FOR ALTER TABLE mysql.gtid_slave_pos ENGINE=InnoDB;
+SET @@global.slave_parallel_threads= @old_parallel_threads;
+SET @@global.slave_parallel_mode   = @old_parallel_mode;
+include/start_slave.inc
+connection master;
+DROP TABLE ti, tm;
+connection slave;
+include/rpl_end.inc
