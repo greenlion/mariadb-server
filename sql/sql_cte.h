@@ -397,6 +397,15 @@ public:
 
   bool add_with_element(With_element *elem);
 
+  /** Call the function for the name of every element of this WITH clause and
+      of the ones after it in the list of the statement */
+  template <class Function> void for_each_name(Function function)
+  {
+    for (With_clause *with= this; with; with= with->next_with_clause)
+      for (With_element *elem= with->with_list.first; elem; elem= elem->next)
+        function(elem->get_name());
+  }
+
   /* Add this with clause to the list of with clauses used in the statement */
   void add_to_list(With_clause **ptr, With_clause ** &last_next)
   {

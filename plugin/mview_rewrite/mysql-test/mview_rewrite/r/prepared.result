@@ -1,0 +1,320 @@
+#
+# Prepared statements: the rewrite is made when the statement is executed,
+# and checked at every execution
+#
+SET default_storage_engine=InnoDB;
+CREATE TABLE s (id INT PRIMARY KEY, region VARCHAR(10) NOT NULL, product INT,
+amount DECIMAL(10,2) NOT NULL, d DATE NOT NULL)
+DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+INSERT INTO s VALUES (1, 'north', 1, 10, '2025-01-01'),
+(2, 'north', 2, 5.5, '2025-01-02'), (3, 'south', 1, 7.25, '2025-02-01'),
+(4, 'east', NULL, 1, '2025-02-03');
+SET mview_rewrite_use_manual_views = ON;
+PREPARE p1 FROM 'SELECT region, SUM(amount) FROM s WHERE product = ? GROUP BY region';
+PREPARE p2 FROM 'SELECT product, COUNT(*) FROM s WHERE region IN (?, ?) GROUP BY product ORDER BY product LIMIT ?';
+SET @one = 1, @n = 'north', @e = 'EAST', @lim = 2, @null = NULL;
+# no view yet
+EXECUTE p1 USING @one;
+region	SUM(amount)
+north	10.00
+south	7.25
+CREATE MATERIALIZED VIEW v REFRESH MANUAL AS
+SELECT region, product, COUNT(*) AS n, SUM(amount) AS total FROM s
+GROUP BY region, product;
+# a view that was made after the statement
+EXECUTE p1 USING @one;
+region	SUM(amount)
+north	10.00
+south	7.25
+Warnings:
+Note	4294	The query is answered from materialized views: SELECT `v`.`mv$g0` AS `region`, SUM(`v`.`mv$s1`) AS `SUM(amount)` FROM `test`.`v` `v` WHERE (`v`.`mv$g1` = ?) GROUP BY `v`.`mv$g0`
+EXECUTE p1 USING @one;
+region	SUM(amount)
+north	10.00
+south	7.25
+Warnings:
+Note	4294	The query is answered from materialized views: SELECT `v`.`mv$g0` AS `region`, SUM(`v`.`mv$s1`) AS `SUM(amount)` FROM `test`.`v` `v` WHERE (`v`.`mv$g1` = ?) GROUP BY `v`.`mv$g0`
+EXECUTE p2 USING @n, @e, @lim;
+product	COUNT(*)
+NULL	1
+1	1
+Warnings:
+Note	4294	The query is answered from materialized views: SELECT `v`.`mv$g1` AS `product`, CAST(COALESCE(SUM(`v`.`mv$count`),0) AS SIGNED) AS `COUNT(*)` FROM `test`.`v` `v` WHERE (`v`.`mv$g0` in (?,?)) GROUP BY `v`.`mv$g1` ORDER BY `v`.`mv$g1` LIMIT ?
+# parameters of other types, and NULL
+EXECUTE p1 USING '1';
+region	SUM(amount)
+north	10.00
+south	7.25
+Warnings:
+Note	4294	The query is answered from materialized views: SELECT `v`.`mv$g0` AS `region`, SUM(`v`.`mv$s1`) AS `SUM(amount)` FROM `test`.`v` `v` WHERE (`v`.`mv$g1` = ?) GROUP BY `v`.`mv$g0`
+EXECUTE p1 USING 1.0;
+region	SUM(amount)
+north	10.00
+south	7.25
+Warnings:
+Note	4294	The query is answered from materialized views: SELECT `v`.`mv$g0` AS `region`, SUM(`v`.`mv$s1`) AS `SUM(amount)` FROM `test`.`v` `v` WHERE (`v`.`mv$g1` = ?) GROUP BY `v`.`mv$g0`
+EXECUTE p1 USING @null;
+region	SUM(amount)
+Warnings:
+Note	4294	The query is answered from materialized views: SELECT `v`.`mv$g0` AS `region`, SUM(`v`.`mv$s1`) AS `SUM(amount)` FROM `test`.`v` `v` WHERE (`v`.`mv$g1` = ?) GROUP BY `v`.`mv$g0`
+EXECUTE p1 USING 2 - 1;
+region	SUM(amount)
+north	10.00
+south	7.25
+Warnings:
+Note	4294	The query is answered from materialized views: SELECT `v`.`mv$g0` AS `region`, SUM(`v`.`mv$s1`) AS `SUM(amount)` FROM `test`.`v` `v` WHERE (`v`.`mv$g1` = ?) GROUP BY `v`.`mv$g0`
+EXECUTE p2 USING 'south', NULL, 10;
+product	COUNT(*)
+1	1
+Warnings:
+Note	4294	The query is answered from materialized views: SELECT `v`.`mv$g1` AS `product`, CAST(COALESCE(SUM(`v`.`mv$count`),0) AS SIGNED) AS `COUNT(*)` FROM `test`.`v` `v` WHERE (`v`.`mv$g0` in (?,?)) GROUP BY `v`.`mv$g1` ORDER BY `v`.`mv$g1` LIMIT ?
+EXECUTE p1;
+ERROR HY000: Incorrect arguments to EXECUTE
+# the view has the data of its last refresh
+INSERT INTO s VALUES (5, 'north', 1, 100, '2025-03-01');
+EXECUTE p1 USING @one;
+region	SUM(amount)
+north	10.00
+south	7.25
+Warnings:
+Note	4294	The query is answered from materialized views: SELECT `v`.`mv$g0` AS `region`, SUM(`v`.`mv$s1`) AS `SUM(amount)` FROM `test`.`v` `v` WHERE (`v`.`mv$g1` = ?) GROUP BY `v`.`mv$g0`
+REFRESH MATERIALIZED VIEW v;
+EXECUTE p1 USING @one;
+region	SUM(amount)
+north	110.00
+south	7.25
+Warnings:
+Note	4294	The query is answered from materialized views: SELECT `v`.`mv$g0` AS `region`, SUM(`v`.`mv$s1`) AS `SUM(amount)` FROM `test`.`v` `v` WHERE (`v`.`mv$g1` = ?) GROUP BY `v`.`mv$g0`
+# the view is dropped
+DROP MATERIALIZED VIEW v;
+EXECUTE p1 USING @one;
+region	SUM(amount)
+north	110.00
+south	7.25
+# another view with its name
+CREATE MATERIALIZED VIEW v REFRESH MANUAL AS
+SELECT product, region, SUM(amount) AS total, COUNT(*) AS n FROM s
+WHERE product > 0 GROUP BY product, region;
+EXECUTE p1 USING 2;
+region	SUM(amount)
+north	5.50
+# a value that is not known when the statement is rewritten does not
+# match the condition of the view
+CREATE MATERIALIZED VIEW v2 REFRESH MANUAL AS
+SELECT region, SUM(amount) AS total FROM s WHERE product = 1
+GROUP BY region;
+DROP MATERIALIZED VIEW v;
+EXECUTE p1 USING @one;
+region	SUM(amount)
+north	110.00
+south	7.25
+PREPARE p3 FROM 'SELECT region, SUM(amount) FROM s WHERE product = 1 GROUP BY region';
+EXECUTE p3;
+region	SUM(amount)
+north	110.00
+south	7.25
+Warnings:
+Note	4294	The query is answered from materialized views: SELECT `v2`.`mv$g0` AS `region`, `v2`.`mv$s1` AS `SUM(amount)` FROM `test`.`v2` `v2` ORDER BY `v2`.`mv$g0`
+# a changed session
+SET mview_rewrite_use_manual_views = OFF;
+EXECUTE p3;
+region	SUM(amount)
+north	110.00
+south	7.25
+SET mview_rewrite_use_manual_views = ON;
+EXECUTE p3;
+region	SUM(amount)
+north	110.00
+south	7.25
+Warnings:
+Note	4294	The query is answered from materialized views: SELECT `v2`.`mv$g0` AS `region`, `v2`.`mv$s1` AS `SUM(amount)` FROM `test`.`v2` `v2` ORDER BY `v2`.`mv$g0`
+SET mview_rewrite_enabled = OFF;
+EXECUTE p3;
+region	SUM(amount)
+north	110.00
+south	7.25
+SET mview_rewrite_enabled = ON;
+# the transaction has changes that the view does not have
+BEGIN;
+EXECUTE p3;
+region	SUM(amount)
+north	110.00
+south	7.25
+Warnings:
+Note	4294	The query is answered from materialized views: SELECT `v2`.`mv$g0` AS `region`, `v2`.`mv$s1` AS `SUM(amount)` FROM `test`.`v2` `v2` ORDER BY `v2`.`mv$g0`
+UPDATE s SET amount = 0 WHERE id = 1;
+EXECUTE p3;
+region	SUM(amount)
+north	100.00
+south	7.25
+ROLLBACK;
+EXECUTE p3;
+region	SUM(amount)
+north	110.00
+south	7.25
+Warnings:
+Note	4294	The query is answered from materialized views: SELECT `v2`.`mv$g0` AS `region`, `v2`.`mv$s1` AS `SUM(amount)` FROM `test`.`v2` `v2` ORDER BY `v2`.`mv$g0`
+# temporary tables with the names of the view and of the base table
+CREATE TEMPORARY TABLE v2 (a INT);
+EXECUTE p3;
+region	SUM(amount)
+north	110.00
+south	7.25
+DROP TEMPORARY TABLE v2;
+EXECUTE p3;
+region	SUM(amount)
+north	110.00
+south	7.25
+Warnings:
+Note	4294	The query is answered from materialized views: SELECT `v2`.`mv$g0` AS `region`, `v2`.`mv$s1` AS `SUM(amount)` FROM `test`.`v2` `v2` ORDER BY `v2`.`mv$g0`
+CREATE TEMPORARY TABLE s (region INT, product INT, amount INT);
+EXECUTE p3;
+region	SUM(amount)
+DROP TEMPORARY TABLE s;
+# (the columns were those of the temporary table)
+EXECUTE p3;
+region	SUM(amount)
+north	110.00
+south	7.25
+EXECUTE p3;
+region	SUM(amount)
+north	110.00
+south	7.25
+Warnings:
+Note	4294	The query is answered from materialized views: SELECT `v2`.`mv$g0` AS `region`, `v2`.`mv$s1` AS `SUM(amount)` FROM `test`.`v2` `v2` ORDER BY `v2`.`mv$g0`
+# a changed base table: the refresh is needed before the view is used
+PREPARE p4 FROM 'SELECT * FROM s WHERE product = 1';
+CREATE MATERIALIZED VIEW v3 REFRESH MANUAL AS SELECT * FROM s WHERE product = 1;
+EXECUTE p4;
+id	region	product	amount	d
+1	north	1	10.00	2025-01-01
+3	south	1	7.25	2025-02-01
+5	north	1	100.00	2025-03-01
+Warnings:
+Note	4294	The query is answered from materialized views: SELECT `v3`.`id` AS `id`, `v3`.`region` AS `region`, `v3`.`product` AS `product`, `v3`.`amount` AS `amount`, `v3`.`d` AS `d` FROM `test`.`v3` `v3`
+ALTER TABLE s ADD COLUMN x INT NOT NULL DEFAULT 5;
+EXECUTE p4;
+id	region	product	amount	d	x
+1	north	1	10.00	2025-01-01	5
+3	south	1	7.25	2025-02-01	5
+5	north	1	100.00	2025-03-01	5
+EXECUTE p3;
+region	SUM(amount)
+north	110.00
+south	7.25
+Warnings:
+Note	4294	The query is answered from materialized views: SELECT `v2`.`mv$g0` AS `region`, `v2`.`mv$s1` AS `SUM(amount)` FROM `test`.`v2` `v2` ORDER BY `v2`.`mv$g0`
+ALTER TABLE s MODIFY amount DECIMAL(12,3) NOT NULL;
+# the values of the view have other types: not used
+EXECUTE p3;
+region	SUM(amount)
+north	110.000
+south	7.250
+DROP MATERIALIZED VIEW v2;
+DROP MATERIALIZED VIEW v3;
+# a prepared statement with parameters in a CTE and around it
+CREATE MATERIALIZED VIEW v REFRESH MANUAL AS
+SELECT region, product, COUNT(*) AS n, SUM(amount) AS total FROM s
+GROUP BY region, product;
+PREPARE p5 FROM 'WITH t AS (SELECT region, SUM(amount) AS a FROM s WHERE product = ? GROUP BY region) SELECT ? AS tag, t.* FROM t WHERE a > ? ORDER BY region';
+EXECUTE p5 USING 1, 'x?', 8;
+tag	region	a
+x?	north	110.000
+Warnings:
+Note	4294	The query is answered from materialized views: WITH t AS (SELECT `v`.`mv$g0` AS `region`, SUM(`v`.`mv$s1`) AS `a` FROM `test`.`v` `v` WHERE (`v`.`mv$g1` = ?) GROUP BY `v`.`mv$g0`) SELECT ? AS tag, t.* FROM t WHERE a > ? ORDER BY region
+EXECUTE p5 USING 2, "y'", 1;
+tag	region	a
+y'	north	5.500
+Warnings:
+Note	4294	The query is answered from materialized views: WITH t AS (SELECT `v`.`mv$g0` AS `region`, SUM(`v`.`mv$s1`) AS `a` FROM `test`.`v` `v` WHERE (`v`.`mv$g1` = ?) GROUP BY `v`.`mv$g0`) SELECT ? AS tag, t.* FROM t WHERE a > ? ORDER BY region
+EXECUTE IMMEDIATE 'SELECT ?, region, n FROM (SELECT region, COUNT(*) AS n FROM s WHERE product < ? GROUP BY region) t WHERE n > ?' USING 'a', 2, 0;
+?	region	n
+a	north	2
+a	south	1
+Warnings:
+Note	4294	The query is answered from materialized views: SELECT ?, region, n FROM (SELECT `v`.`mv$g0` AS `region`, CAST(COALESCE(SUM(`v`.`mv$count`),0) AS SIGNED) AS `n` FROM `test`.`v` `v` WHERE (`v`.`mv$g1` < ?) GROUP BY `v`.`mv$g0`) t WHERE n > ?
+# question marks that are not parameters
+PREPARE p6 FROM "SELECT '?' AS q, /* ? */ `c?` FROM (SELECT product AS `c?`, COUNT(*) FROM s WHERE region <> '?' AND product < ? GROUP BY product) t -- ?";
+EXECUTE p6 USING 5;
+q	c?
+?	1
+?	2
+Warnings:
+Note	4294	The query is answered from materialized views: SELECT '?' AS q, /* ? */ `c?` FROM (SELECT `v`.`mv$g1` AS `c?`, CAST(COALESCE(SUM(`v`.`mv$count`),0) AS SIGNED) AS `COUNT(*)` FROM `test`.`v` `v` WHERE (`v`.`mv$g0` <> '?') AND (`v`.`mv$g1` < ?) GROUP BY `v`.`mv$g1`) t -- ?
+# EXPLAIN
+PREPARE p7 FROM 'EXPLAIN SELECT product, SUM(amount) FROM s WHERE region = ? GROUP BY product';
+EXECUTE p7 USING 'north';
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	v	ref	mv$ix_group	mv$ix_group	43	const	2	Using index condition; Using where
+Warnings:
+Note	4294	The query is answered from materialized views: EXPLAIN SELECT `v`.`mv$g1` AS `product`, SUM(`v`.`mv$s1`) AS `SUM(amount)` FROM `test`.`v` `v` WHERE (`v`.`mv$g0` = ?) GROUP BY `v`.`mv$g1`
+# the text in the logs is the one of the statement
+SET @old_output = @@GLOBAL.log_output, @old_log = @@GLOBAL.general_log;
+EXECUTE p1 USING 77;
+SET GLOBAL log_output = 'TABLE', general_log = ON;
+EXECUTE p1 USING 77;
+region	SUM(amount)
+Warnings:
+Note	4294	The query is answered from materialized views: SELECT `v`.`mv$g0` AS `region`, SUM(`v`.`mv$s1`) AS `SUM(amount)` FROM `test`.`v` `v` WHERE (`v`.`mv$g1` = ?) GROUP BY `v`.`mv$g0`
+SET GLOBAL general_log = OFF;
+SELECT command_type, argument FROM mysql.general_log WHERE argument LIKE '%77%';
+command_type	argument
+Query	EXECUTE p1 USING 77
+Execute	SELECT region, SUM(amount) FROM s WHERE product = 77 GROUP BY region
+TRUNCATE mysql.general_log;
+SET GLOBAL log_output = @old_output, general_log = @old_log;
+# a cursor of a stored procedure, and dynamic SQL in it
+CREATE PROCEDURE pr()
+BEGIN
+DECLARE a DECIMAL(12,3);
+DECLARE c CURSOR FOR SELECT SUM(amount) FROM s WHERE product = 1;
+OPEN c; FETCH c INTO a; CLOSE c;
+SELECT a;
+EXECUTE IMMEDIATE 'SELECT SUM(amount) FROM s WHERE product = ?' USING 1;
+END$$
+CALL pr();
+a
+117.250
+SUM(amount)
+117.250
+Warnings:
+Note	4294	The query is answered from materialized views: SELECT SUM(`v`.`mv$s1`) AS `SUM(amount)` FROM `test`.`v` `v` WHERE (`v`.`mv$g1` = ?)
+CALL pr();
+a
+117.250
+SUM(amount)
+117.250
+Warnings:
+Note	4294	The query is answered from materialized views: SELECT SUM(`v`.`mv$s1`) AS `SUM(amount)` FROM `test`.`v` `v` WHERE (`v`.`mv$g1` = ?)
+DROP PROCEDURE pr;
+# the plugin goes away and comes back while statements are prepared
+UNINSTALL SONAME 'mview_rewrite';
+EXECUTE p1 USING 1;
+region	SUM(amount)
+north	110.000
+south	7.250
+INSTALL SONAME 'mview_rewrite';
+SET mview_rewrite_use_manual_views = ON;
+EXECUTE p1 USING 1;
+region	SUM(amount)
+north	110.000
+south	7.250
+Warnings:
+Note	4294	The query is answered from materialized views: SELECT `v`.`mv$g0` AS `region`, SUM(`v`.`mv$s1`) AS `SUM(amount)` FROM `test`.`v` `v` WHERE (`v`.`mv$g1` = ?) GROUP BY `v`.`mv$g0`
+EXECUTE p1 USING 1;
+region	SUM(amount)
+north	110.000
+south	7.250
+Warnings:
+Note	4294	The query is answered from materialized views: SELECT `v`.`mv$g0` AS `region`, SUM(`v`.`mv$s1`) AS `SUM(amount)` FROM `test`.`v` `v` WHERE (`v`.`mv$g1` = ?) GROUP BY `v`.`mv$g0`
+UNINSTALL SONAME 'mview_rewrite';
+DEALLOCATE PREPARE p1;
+INSTALL SONAME 'mview_rewrite';
+DEALLOCATE PREPARE p2;
+DEALLOCATE PREPARE p3;
+DEALLOCATE PREPARE p4;
+DEALLOCATE PREPARE p5;
+DEALLOCATE PREPARE p6;
+DEALLOCATE PREPARE p7;
+DROP MATERIALIZED VIEW v;
+DROP TABLE s;

@@ -84,6 +84,7 @@
 #include "sql_alter.h"
 #include "sql_audit.h"
 #include "sql_prepare.h"
+#include "mview.h"
 #include "sql_cte.h"
 #include "debug_sync.h"
 #include "probes_mysql.h"
@@ -8032,6 +8033,10 @@ void mysql_parse(THD *thd, char *rawbuf, uint length,
             lex->safe_to_cache_query= 0;
             thd->server_status|= SERVER_MORE_RESULTS_EXISTS;
           }
+          int error __attribute__((unused));
+          error= lex->sql_command == SQLCOM_SELECT &&
+                 Mview_rewriter_guard::is_loaded() &&
+                 mview_rewrite_statement(thd);
           lex->set_trg_event_type_for_tables();
           MYSQL_QUERY_EXEC_START(thd->query(),
                                  thd->thread_id,
@@ -8040,8 +8045,8 @@ void mysql_parse(THD *thd, char *rawbuf, uint length,
                                  (char *) thd->security_ctx->host_or_ip,
                                  0);
 
-          int error __attribute__((unused));
-          error= mysql_execute_command(thd);
+          if (likely(!error))
+            error= mysql_execute_command(thd);
           MYSQL_QUERY_EXEC_DONE(error);
 	}
       }

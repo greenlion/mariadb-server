@@ -1,0 +1,113 @@
+MVIEW_REWRITE: answering queries from materialized views
+=======================================================
+
+A SELECT that can be computed from a materialized view (CREATE MATERIALIZED
+VIEW, see sql/mview.h) reads the view instead of its tables. The view matching
+is the algorithm of
+
+  J. Goldstein, P.-A. Larson: Optimizing Queries Using Materialized Views:
+  A Practical, Scalable Solution. SIGMOD 2001.
+
+  INSTALL SONAME 'mview_rewrite';
+
+A rewritten statement has the note "The query is answered from materialized
+views: ..." with the SQL that was executed, and EXPLAIN shows its plan.
+SET mview_rewrite_trace=ON adds notes on why each view is used or not.
+
+
+What is matched
+---------------
+
+A query block with inner joins, WHERE, GROUP BY, aggregate functions, HAVING,
+DISTINCT, ORDER BY and LIMIT, against views with inner joins:
+
+- Column equivalence classes; the equijoin, range and residual subsumption
+  tests; compensating equalities, ranges and conditions (section 3.1).
+- Tables of the view that the query does not have, when they are joined by
+  NOT NULL foreign keys to unique keys (section 3.2).
+  mview_rewrite_use_foreign_keys=OFF turns this off: foreign keys may be
+  violated with foreign_key_checks=0.
+- Aggregate views (section 3.3): the same groups, or coarser ones. COUNT, SUM,
+  AVG, MIN, MAX, STDDEV and VARIANCE are computed from the states in the view.
+- A view may replace some of the tables of the query; the others are joined
+  to it. mview_rewrite_partial=OFF turns this off.
+- The filter tree of section 4 finds the candidate views.
+
+There is no comparison of costs. Of the views that match, the one is taken
+that replaces the most tables, then one that aggregates, then one with the
+same groups, then the one with fewer extra tables and conditions.
+
+A statement that is not one such query block is rewritten in parts: its common
+table expressions, subqueries, derived tables and parenthesised parts of set
+operations, each one as if it were a statement. A correlated subquery is left
+as it is.
+
+
+Which views answer a statement
+------------------------------
+
+- REFRESH SYNCHRONOUS views of transactional storage engines, while the
+  MVIEW_REFRESH daemon maintains them. They trail the commits of other
+  sessions by the delay of the daemon. A session that committed a change does
+  not use them before the daemon has applied that change.
+- REFRESH MANUAL views only with mview_rewrite_use_manual_views=ON: they have
+  the data of their last refresh.
+- The user needs SELECT on the whole of the base tables, and on the view.
+  Without it the statement is not rewritten.
+- Views with outer joins are not used.
+
+
+Prepared statements
+-------------------
+
+The views are looked for when a statement is executed for the first time, and
+again when the materialized views or the variables of the session have
+changed. Each execution checks that the views are current and that the
+privileges are there, and reads the base tables otherwise. The value of a
+parameter is not known to the matching: WHERE a = ? does not match a view that
+has only the rows with a = 1.
+
+The result has the same columns and types as without the views. That is why
+STDDEV and VARIANCE in the select list of a prepared statement are not
+computed from their states.
+
+
+Statements that are not rewritten
+---------------------------------
+
+- statements of stored programs, INSERT ... SELECT and the like;
+- (in the query block that would be rewritten) set operations, outer joins,
+  NATURAL and USING joins, window functions, WITH ROLLUP;
+- locking reads, SELECT ... INTO, SET STATEMENT, LIMIT ROWS EXAMINED,
+  PROCEDURE; optimizer hints in parts of a statement;
+- temporary tables, system versioned tables, partition selection;
+- in a transaction that has changed data, under LOCK TABLES, with the
+  isolation level SERIALIZABLE;
+- with the sql_mode ANSI_QUOTES, NO_BACKSLASH_ESCAPES, ORACLE, or one that
+  changes the value of expressions; with a div_precision_increment that is not
+  the global one;
+- expressions of a string column of the GROUP BY of a view, other than
+  comparisons, unless its collation is a binary one without padding: 'a' and
+  'A' are one group, and the view has one of them.
+
+The last digit of STDDEV and VARIANCE may be another one than without the
+views, as it is of floating point sums in another order.
+
+
+Variables
+---------
+
+  mview_rewrite_enabled             ON   rewrite statements
+  mview_rewrite_use_manual_views    OFF  use REFRESH MANUAL views
+  mview_rewrite_use_foreign_keys    ON   eliminate extra tables of views
+  mview_rewrite_partial             ON   views for some of the tables
+  mview_rewrite_use_filter_tree     ON   search candidates with the tree
+  mview_rewrite_trace               OFF  notes on why views are not used
+
+  Status: Mview_rewrite_statements, Mview_rewrite_rewritten,
+  Mview_rewrite_candidates (views tested in full),
+  Mview_rewrite_registry_loads, Mview_rewrite_views.
+
+The definitions of the views are loaded by a thread of the plugin when the
+materialized views change. A statement that holds metadata locks does not wait
+for it; it is not rewritten.

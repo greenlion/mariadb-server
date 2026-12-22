@@ -62,6 +62,7 @@
 #include "sp_rcontext.h"
 #include "sp_head.h"
 #include "sql_table.h"
+#include "mview.h"
 #include "log_cache.h"
 
 #include "wsrep_mysqld.h"
@@ -8414,6 +8415,8 @@ MYSQL_BIN_LOG::write_gtid_event(THD *thd, binlog_cache_data *cache_data,
     DBUG_RETURN(true);
 
   thd->set_last_commit_gtid(gtid);
+  if (!cache_data)
+    mview_note_commit(thd, log_file_name, my_b_tell(&log_file));
   if (thd->get_binlog_flags_for_alter() & Gtid_log_event::FL_START_ALTER_E1)
     thd->set_binlog_start_alter_seq_no(gtid.seq_no);
 

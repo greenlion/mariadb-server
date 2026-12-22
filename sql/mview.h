@@ -46,12 +46,14 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <string>
 #include <utility>
 #include <vector>
 
 class THD;
+struct LEX;
 
 enum class Mview_refresh_mode
 {
@@ -220,5 +222,152 @@ const char *mview_binlog_problem();
 /** Incremented when a materialized view is created, dropped, altered or
     refreshed */
 extern std::atomic<uint64_t> mview_registry_version;
+
+/* ------------------------------------------------------------------ */
+/* Which views are current: told by the thread that maintains them     */
+/* ------------------------------------------------------------------ */
+
+/** A view that is kept current */
+struct Mview_maintained
+{
+  std::string db, name;
+  uint64_t epoch;
+  bool operator==(const Mview_maintained &other) const
+  { return epoch == other.epoch && db == other.db && name == other.name; }
+};
+
+/** Replace the list of the views that are kept current */
+void mview_set_maintained(std::vector<Mview_maintained> views);
+/** Is this version of the view kept current */
+bool mview_is_maintained(const std::string &db, const std::string &name,
+                         uint64_t epoch);
+/** Changes with the list of mview_set_maintained() */
+extern std::atomic<uint64_t> mview_maintained_version;
+
+/**
+  The maintained views have every transaction before this position.
+  @param file         name of the binary log file; empty: not known
+  @param reset_count  MYSQL_BIN_LOG::get_reset_master_count()
+*/
+void mview_set_applied_position(const std::string &file, uint64_t pos,
+                                uint64_t reset_count);
+
+/** The session has written a transaction to the binary log, at this
+    position */
+void mview_note_commit(THD *thd, const char *file, uint64_t pos);
+/** Do the maintained views have what the session has committed */
+bool mview_session_is_applied(THD *thd);
+
+/* ------------------------------------------------------------------ */
+/* Query rewrite                                                       */
+/* ------------------------------------------------------------------ */
+
+/**
+  What the rewrite of a prepared statement depends on, except for the tables
+  and the parameters. When it changes, the statement is matched again.
+*/
+struct Mview_rewrite_state
+{
+  uint64_t registry= 0, maintained= 0, session= 0;
+  bool operator==(const Mview_rewrite_state &other) const
+  {
+    return registry == other.registry && maintained == other.maintained &&
+           session == other.session;
+  }
+};
+
+/** A statement that reads materialized views in the place of base tables */
+struct Mview_rewrite
+{
+  std::string sql;
+  /// The parameter of the original statement for every parameter of sql
+  std::vector<unsigned> params;
+  /// A SYNCHRONOUS view is read
+  bool synchronous= false;
+  struct Table
+  {
+    std::string db, name, version;
+  };
+  /// The views, and the base tables that they replace
+  std::vector<Table> tables;
+  /// Not possible now, but perhaps the next time
+  bool try_again= false;
+};
+
+/**
+  Rewrites SELECT statements to read materialized views: a plugin. The
+  functions are called by any session, and never fail the statement.
+*/
+class Mview_rewriter
+{
+public:
+  virtual ~Mview_rewriter()= default;
+  /**
+    May the statements of the session be rewritten.
+    @param[out] state
+  */
+  virtual bool may_rewrite(THD *thd, Mview_rewrite_state *state)= 0;
+  /**
+    Find a rewrite.
+    @param lex       the parse tree of the statement; not resolved
+    @param text      its text
+    @param prepared  a prepared statement: the rewrite does not depend on
+                     what the session has committed
+    @retval true     found
+  */
+  virtual bool rewrite(THD *thd, LEX *lex, const char *text, size_t length,
+                       bool prepared, Mview_rewrite *result)= 0;
+  /** Can the rewrite of a prepared statement be executed now */
+  virtual bool is_valid(THD *thd, const Mview_rewrite &rewrite)= 0;
+  /** A rewritten statement is executed */
+  virtual void executed()= 0;
+  /** Explain in a note why the statement is not executed rewritten */
+  virtual void trace(THD *thd, const char *why)= 0;
+};
+
+/** The rewriter that is loaded; NULL waits until the old one is not used */
+void mview_set_rewriter(Mview_rewriter *rewriter);
+
+/**
+  Keeps the rewriter loaded while it is used. The test costs nothing when
+  there is no rewriter.
+*/
+class Mview_rewriter_guard
+{
+  Mview_rewriter *m_rewriter;
+  static Mview_rewriter *acquire();
+  static void release();
+public:
+  Mview_rewriter_guard() :m_rewriter(is_loaded() ? acquire() : nullptr) {}
+  ~Mview_rewriter_guard()
+  {
+    if (m_rewriter)
+      release();
+  }
+  Mview_rewriter_guard(const Mview_rewriter_guard&)= delete;
+  Mview_rewriter_guard &operator=(const Mview_rewriter_guard&)= delete;
+  explicit operator bool() const { return m_rewriter; }
+  Mview_rewriter *operator->() const { return m_rewriter; }
+  static bool is_loaded();
+};
+
+/**
+  Rewrite the statement in thd->lex, a SELECT that is parsed and not
+  resolved. Then thd->lex is the rewritten statement.
+  @retval true  error (reported)
+*/
+bool mview_rewrite_statement(THD *thd);
+
+/** A note with the statement that is executed */
+void mview_note_rewritten(THD *thd, const std::string &sql);
+
+/**
+  Parse a statement into a LEX of its own and call the function with it.
+  Errors and warnings are not reported.
+  @param placeholders  it may have ? parameters
+  @retval true  it does not parse
+*/
+bool mview_parse(THD *thd, const char *sql, size_t length, bool placeholders,
+                 const std::function<void(LEX*)> &function);
 
 #endif /* SQL_MVIEW_INCLUDED */

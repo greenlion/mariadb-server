@@ -5106,6 +5106,12 @@ public:
   bool mview_maintenance= false;
   /* The next CREATE TABLE makes a table of a materialized view: its metadata */
   LEX_CUSTRING mview_create_def= {NULL, 0};
+  /**
+    Where the last transaction of the session is in the binary log, for
+    mview_session_is_applied(); 0 if there is none
+  */
+  uint64 mview_commit_position= 0;
+  uint64 mview_commit_reset_count= 0;
 
   void give_protection_error();
   /*

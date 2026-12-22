@@ -12469,3 +12469,5 @@ ER_MVIEW_NOT_MAINTAINED
         eng "REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: %s"
 ER_MVIEW_BINLOG_IN_ENGINE
         eng "REFRESH SYNCHRONOUS needs a binary log in files, but --binlog-storage-engine is set; use REFRESH MANUAL"
+ER_MVIEW_QUERY_REWRITTEN
+        eng "The query is answered from materialized views: %s"

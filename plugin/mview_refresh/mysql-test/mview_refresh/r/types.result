@@ -62,9 +62,7 @@ vt: 2 rows, 0 missing, 0 extra
 vk: 4 rows, 0 missing, 0 extra
 va: 3 rows, 0 missing, 0 extra
 # nothing was refreshed: every change was applied by rows
-SHOW GLOBAL STATUS LIKE 'Mview_refresh_apply_errors';
-Variable_name	Value
-Mview_refresh_apply_errors	0
+apply errors: 0
 SHOW GLOBAL STATUS LIKE 'Mview_refresh_stale_views';
 Variable_name	Value
 Mview_refresh_stale_views	0

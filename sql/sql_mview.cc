@@ -52,6 +52,7 @@
 #include <functional>
 #include <mutex>
 #include <set>
+#include <shared_mutex>
 
 /** Prefix of every internal column / index name */
 #define MVIEW_INTERNAL_PREFIX "mv$"
@@ -60,6 +61,7 @@
 
 std::atomic<uint64_t> mview_registry_version{1};
 std::atomic<bool> mview_maintainer_running{false};
+std::atomic<uint64_t> mview_maintained_version{1};
 
 /**
   The names of the materialized views, for mview_load_all(). It scans the
@@ -2560,4 +2562,228 @@ bool Sql_cmd_alter_mview::execute(THD *thd)
     DBUG_RETURN(true);
   warn_not_maintained(thd, m_mode);
   DBUG_RETURN(finish(thd));
+}
+
+/* ------------------------------------------------------------------ */
+/* Which views are current                                             */
+/* ------------------------------------------------------------------ */
+
+static struct
+{
+  std::mutex mutex;
+  std::vector<Mview_maintained> views;
+} mview_maintained;
+
+/*
+  A position in the binary log as one number: the number of the file and the
+  offset. 0: not known.
+*/
+static std::atomic<uint64_t> mview_applied_position{0};
+static std::atomic<uint64_t> mview_applied_reset_count{0};
+
+static uint64_t binlog_position(const char *file, uint64_t pos)
+{
+  const char *dot= strrchr(file, '.');
+  return dot ? (uint64_t) strtoull(dot + 1, NULL, 10) << 40 | pos : 0;
+}
+
+
+void mview_set_maintained(std::vector<Mview_maintained> views)
+{
+  std::lock_guard<std::mutex> guard(mview_maintained.mutex);
+  if (mview_maintained.views == views)
+    return;
+  mview_maintained.views= std::move(views);
+  mview_maintained_version.fetch_add(1);
+}
+
+
+bool mview_is_maintained(const std::string &db, const std::string &name,
+                         uint64_t epoch)
+{
+  std::lock_guard<std::mutex> guard(mview_maintained.mutex);
+  for (const Mview_maintained &view : mview_maintained.views)
+    if (view.epoch == epoch && view.name == name && view.db == db)
+      return true;
+  return false;
+}
+
+
+void mview_set_applied_position(const std::string &file, uint64_t pos,
+                                uint64_t reset_count)
+{
+  if (mview_applied_reset_count != reset_count)
+  {
+    mview_applied_position= 0;
+    mview_applied_reset_count= reset_count;
+  }
+  mview_applied_position= file.empty() ? 0 : binlog_position(file.c_str(),
+                                                             pos);
+}
+
+
+void mview_note_commit(THD *thd, const char *file, uint64_t pos)
+{
+  thd->mview_commit_position= binlog_position(file, pos);
+  thd->mview_commit_reset_count= mysql_bin_log.get_reset_master_count();
+}
+
+
+bool mview_session_is_applied(THD *thd)
+{
+  if (!thd->mview_commit_position)
+    return true;
+  const uint64_t applied= mview_applied_position;
+  const uint64_t reset_count= mview_applied_reset_count;
+  /* After RESET MASTER the position starts again, after it was unknown */
+  if (!applied || mview_applied_position < applied ||
+      reset_count != mysql_bin_log.get_reset_master_count())
+    return false;
+  /* All views are refreshed after RESET MASTER */
+  if (thd->mview_commit_reset_count != reset_count)
+    return true;
+  /* The commit is the position where its transaction starts */
+  return applied > thd->mview_commit_position;
+}
+
+/* ------------------------------------------------------------------ */
+/* Query rewrite                                                       */
+/* ------------------------------------------------------------------ */
+
+static std::shared_mutex mview_rewriter_lock;
+static std::atomic<Mview_rewriter*> mview_rewriter{NULL};
+
+void mview_set_rewriter(Mview_rewriter *rewriter)
+{
+  std::unique_lock<std::shared_mutex> guard(mview_rewriter_lock);
+  mview_rewriter= rewriter;
+}
+
+
+bool Mview_rewriter_guard::is_loaded()
+{
+  return unlikely(mview_rewriter.load(std::memory_order_relaxed) != NULL);
+}
+
+
+Mview_rewriter *Mview_rewriter_guard::acquire()
+{
+  mview_rewriter_lock.lock_shared();
+  Mview_rewriter *rewriter= mview_rewriter;
+  if (!rewriter)
+    mview_rewriter_lock.unlock_shared();
+  return rewriter;
+}
+
+
+void Mview_rewriter_guard::release()
+{
+  mview_rewriter_lock.unlock_shared();
+}
+
+
+bool mview_parse(THD *thd, const char *sql, size_t length, bool placeholders,
+                 const std::function<void(LEX*)> &function)
+{
+  MEM_ROOT root;
+  init_sql_alloc(key_memory_prepared_statement_main_mem_root, &root,
+                 thd->variables.query_alloc_block_size, 0,
+                 MYF(MY_THREAD_SPECIFIC));
+  char *text= strmake_root(&root, sql, length);
+  Parser_state parser_state;
+  if (!text || parser_state.init(thd, text, length))
+  {
+    free_root(&root, MYF(0));
+    return true;
+  }
+  parser_state.m_lip.stmt_prepare_mode= placeholders;
+  parser_state.m_lip.multi_statements= false;
+
+  Query_arena arena(&root, Query_arena::STMT_INITIALIZED), backup_arena;
+  Query_arena *stmt_arena= thd->stmt_arena;
+  thd->set_n_backup_active_arena(&arena, &backup_arena);
+  thd->stmt_arena= &arena;
+  LEX *old_lex= thd->lex;
+  const THD::used_t used= thd->used;
+  Diagnostics_area *da= thd->get_stmt_da();
+  Diagnostics_area parse_da(thd->query_id, false, true);
+  thd->set_stmt_da(&parse_da);
+  bool res;
+  {
+    LEX lex;
+    thd->lex= &lex;
+    lex_start(thd);
+    /* Parameters know their position in the text of the statement */
+    const CSET_STRING query= thd->query_string;
+    thd->set_query(text, length);
+    res= parse_sql(thd, &parser_state, NULL) || thd->is_error();
+    thd->set_query(query);
+    thd->set_stmt_da(da);
+    thd->used= used;
+    if (!res)
+      function(&lex);
+    lex_end(&lex);
+    delete lex.result;
+    lex.result= NULL;
+    thd->lex= old_lex;
+  }
+  thd->stmt_arena= stmt_arena;
+  thd->restore_active_arena(&arena, &backup_arena);
+  arena.free_items();
+  free_root(&root, MYF(0));
+  return res;
+}
+
+
+/** Parse a statement into thd->lex */
+static bool parse_again(THD *thd, const char *sql, size_t length)
+{
+  Parser_state parser_state;
+  char *text= thd->strmake(sql, length);
+  if (!text || parser_state.init(thd, text, length))
+    return true;
+  parser_state.m_lip.multi_statements= false;
+  thd->end_statement();
+  lex_start(thd);
+  return parse_sql(thd, &parser_state, NULL) || thd->is_error();
+}
+
+
+bool mview_rewrite_statement(THD *thd)
+{
+  Mview_rewrite rewrite;
+  {
+    Mview_rewriter_guard rewriter;
+    Mview_rewrite_state state;
+    if (!rewriter || !rewriter->may_rewrite(thd, &state) ||
+        !rewriter->rewrite(thd, thd->lex, thd->query(), thd->query_length(),
+                           false, &rewrite))
+      return false;
+    rewriter->executed();
+  }
+  if (parse_again(thd, rewrite.sql.data(), rewrite.sql.size()))
+  {
+    sql_print_error("The query on materialized views cannot be parsed (%s): "
+                    "%s", thd->is_error() ? thd->get_stmt_da()->message() : "",
+                    rewrite.sql.c_str());
+    DBUG_ASSERT(0);
+    thd->clear_error();
+    return parse_again(thd, thd->query(), thd->query_length());
+  }
+  /* The query cache does not know the tables that are not read any more */
+  thd->lex->safe_to_cache_query= 0;
+  mview_note_rewritten(thd, rewrite.sql);
+  return false;
+}
+
+
+void mview_note_rewritten(THD *thd, const std::string &sql)
+{
+  /* Not limited to the length of a formatted message */
+  std::string text= ER_THD(thd, ER_MVIEW_QUERY_REWRITTEN);
+  const size_t place= text.find("%s");
+  if (place != std::string::npos)
+    text.replace(place, 2, sql);
+  push_warning(thd, Sql_condition::WARN_LEVEL_NOTE, ER_MVIEW_QUERY_REWRITTEN,
+               text.c_str());
 }

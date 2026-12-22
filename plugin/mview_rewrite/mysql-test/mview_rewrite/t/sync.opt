@@ -1,0 +1,1 @@
+--plugin-load-add=$MVIEW_REFRESH_SO --log-bin --binlog-format=ROW

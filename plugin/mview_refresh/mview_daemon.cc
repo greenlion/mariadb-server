@@ -802,6 +802,8 @@ private:
   void load_state();
   void save_state(bool clean= false);
   void publish_stale();
+  void publish_maintained();
+  void set_serving(bool on);
   void publish_applied();
 
   /* Views */
@@ -927,6 +929,13 @@ private:
   /* Views */
   bool views_loaded= false, ever_loaded= false;
   uint64_t registry_version= 0;
+  /**
+    The views were current at some time since the daemon has started or was
+    paused: from then on they are at most behind by the delay of the daemon,
+    and may be used to answer queries.
+  */
+  bool serving= false;
+  time_t serving_since= 0;
   std::vector<View> views;
   Mview_base_tables base_tables;
   std::map<Mview_table_name, Tracked_table> tracked;
@@ -1359,6 +1368,32 @@ void Daemon::publish_applied()
   }
   status.applied_pos= saved.pos;
   status.reset_count= reset_count;
+  mview_set_applied_position(saved.file, saved.pos, reset_count);
+}
+
+
+/** Tell the server which views are current, for the rewrite of queries */
+void Daemon::publish_maintained()
+{
+  std::vector<Mview_maintained> list;
+  if (serving)
+  {
+    /* Others see the steps of a change of a view that is not transactional */
+    for (const View &view : views)
+      if (view.maintained && !view.needs_refresh && view.transactional)
+        list.push_back({view.def.db, view.def.name, view.def.epoch});
+  }
+  mview_set_maintained(std::move(list));
+}
+
+
+void Daemon::set_serving(bool on)
+{
+  if (on == serving)
+    return;
+  serving= on;
+  serving_since= my_time(0);
+  publish_maintained();
 }
 
 
@@ -1375,8 +1410,11 @@ void Daemon::publish_stale()
            entry.first.second;
   }
   status.stale_views= count;
-  std::lock_guard<std::mutex> guard(status.mutex);
-  status.stale_list= list;
+  {
+    std::lock_guard<std::mutex> guard(status.mutex);
+    status.stale_list= list;
+  }
+  publish_maintained();
 }
 
 /* ------------------------------------------------------------------ */
@@ -1904,6 +1942,8 @@ bool Daemon::next_file(std::string *why)
 void Daemon::forget_position()
 {
   refresh_all_pending= true;
+  set_serving(false);
+  mview_set_applied_position("", 0, reset_count);
   have_saved= false;
   {
     std::lock_guard<std::mutex> guard(status.mutex);
@@ -4191,6 +4231,8 @@ Result Daemon::apply_batch(bool allow_defer)
   status.transactions+= batch.transactions;
   status.rows+= batch.changes.rows;
   status.last_applied= status.last_read.load();
+  if (status.last_applied >= serving_since)
+    set_serving(true);
   clear_batch();
   return Result::OK;
 }
@@ -4214,6 +4256,7 @@ void Daemon::run(void *stack_base)
     status.read_file.clear();
   }
   status.applied_pos= status.read_pos= 0;
+  serving_since= my_time(0);
   log_message(LOG_NOTE, "started");
 
   uint restarts= 0;
@@ -4224,12 +4267,14 @@ void Daemon::run(void *stack_base)
     if (!sv_enabled)
     {
       set_state("paused");
+      set_serving(false);
       pause(200);
       continue;
     }
     if (check_requirements())
     {
       close_reader();
+      set_serving(false);
       pause(1000);
       continue;
     }
@@ -4274,6 +4319,7 @@ void Daemon::run(void *stack_base)
         if (state_dirty && Clock::now() - last_save > std::chrono::seconds(1))
           save_state();
         publish_applied();
+        set_serving(true);
         /* The positions of aggregate views follow to the next file */
         bool behind= false;
         for (const View &view : views)
@@ -4368,6 +4414,8 @@ void Daemon::run(void *stack_base)
   }
 
   set_state("stopping");
+  set_serving(false);
+  mview_set_applied_position("", 0, reset_count);
   thd->reset_killed();
   release_pin();
   end_transaction(false);

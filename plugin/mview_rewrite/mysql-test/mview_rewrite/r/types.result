@@ -1,0 +1,88 @@
+#
+# Values that are equal but not the same, and values that are shown in
+# another way when they come from a view
+#
+SET NAMES utf8mb4;
+SET default_storage_engine=InnoDB;
+SET mview_rewrite_use_manual_views = ON;
+CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(5), b VARCHAR(5) COLLATE utf8mb4_nopad_bin,
+e ENUM('z', 'y', 'x'), z INT(5) ZEROFILL, bt BIT(3), n INT, c DECIMAL(6,2),
+u BIGINT UNSIGNED) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+INSERT INTO t VALUES (1, 'a', 'a', 'z', 1, 1, 1, 1.5, 1),
+(2, 'A', 'a ', 'y', 2, 2, 2, 2.25, 2), (3, 'a ', 'A', 'x', 3, 3, 3, 7, 3),
+(4, 'b', 'b', 'x', NULL, 7, NULL, NULL, 18446744073709551615),
+(5, NULL, NULL, NULL, 3, NULL, 5, 0, NULL);
+CREATE MATERIALIZED VIEW v REFRESH MANUAL AS
+SELECT s, b, e, z, bt, n, COUNT(*) AS cnt, STDDEV(n) AS d, MIN(z) AS mz,
+MAX(e) AS me, VAR_SAMP(c) AS vc, SUM(c) AS sc
+FROM t GROUP BY s, b, e, z, bt, n;
+CREATE MATERIALIZED VIEW w REFRESH MANUAL AS
+SELECT s, COUNT(*) AS cnt, SUM(n) AS sn, STDDEV(n) AS d FROM t GROUP BY s;
+# the strings of a group are not all the same: only comparisons
+SELECT COUNT(*) FROM t WHERE s = 'A';
+# rewritten: SELECT CAST(COALESCE(SUM(`v`.`mv$count`),0) AS SIGNED) AS `COUNT(*)` FROM `test`.`v` `v` WHERE (`v`.`mv$g0` = 'A')
+SELECT COUNT(*), COUNT(DISTINCT s) FROM t WHERE s IS NOT NULL;
+# rewritten: SELECT CAST(COALESCE(SUM(`v`.`mv$count`),0) AS SIGNED) AS `COUNT(*)`, count(distinct `v`.`mv$g0`) AS `COUNT(DISTINCT s)` FROM `test`.`v` `v` WHERE (`v`.`mv$g0` is not null)
+SELECT COUNT(*) FROM t WHERE BINARY s = 'A';
+# not rewritten
+SELECT COUNT(*) FROM t WHERE s = 'A' COLLATE utf8mb4_bin;
+# not rewritten
+SELECT HEX(s), COUNT(*) FROM t GROUP BY HEX(s);
+# not rewritten
+SELECT COUNT(DISTINCT HEX(s)) FROM t;
+# not rewritten
+SELECT COUNT(*) FROM t WHERE s LIKE 'a';
+# not rewritten
+# those of a binary collation are
+SELECT HEX(b), COUNT(*) FROM t WHERE LENGTH(b) < 5 GROUP BY HEX(b);
+# rewritten: SELECT hex(`v`.`mv$g1`) AS `HEX(b)`, CAST(COALESCE(SUM(`v`.`mv$count`),0) AS SIGNED) AS `COUNT(*)` FROM `test`.`v` `v` WHERE (octet_length(`v`.`mv$g1`) < 5) GROUP BY hex(`v`.`mv$g1`)
+# ENUM, ZEROFILL, BIT
+SELECT e, e + 0, COUNT(*) FROM t GROUP BY e ORDER BY e;
+# rewritten: SELECT `v`.`mv$g2` AS `e`, `v`.`mv$g2` + 0 AS `e + 0`, CAST(COALESCE(SUM(`v`.`mv$count`),0) AS SIGNED) AS `COUNT(*)` FROM `test`.`v` `v` GROUP BY `v`.`mv$g2` ORDER BY `v`.`mv$g2`
+SELECT MAX(e) FROM t;
+# rewritten: SELECT MAX(`v`.`mv$s4`) AS `MAX(e)` FROM `test`.`v` `v`
+SELECT z, COUNT(*), CONCAT(z) FROM t GROUP BY z;
+# rewritten: SELECT `v`.`mv$g3` AS `z`, CAST(COALESCE(SUM(`v`.`mv$count`),0) AS SIGNED) AS `COUNT(*)`, concat(`v`.`mv$g3`) AS `CONCAT(z)` FROM `test`.`v` `v` GROUP BY `v`.`mv$g3`
+SELECT MIN(z) FROM t;
+# not rewritten
+SELECT bt + 0, COUNT(*) FROM t GROUP BY bt;
+# rewritten: SELECT `v`.`mv$g4` + 0 AS `bt + 0`, CAST(COALESCE(SUM(`v`.`mv$count`),0) AS SIGNED) AS `COUNT(*)` FROM `test`.`v` `v` GROUP BY `v`.`mv$g4`
+# STDDEV has a number of decimals (the values of a prepared statement may be
+# sent as they are, not rounded)
+SELECT s, STDDEV(n) FROM t GROUP BY s;
+# rewritten: SELECT `w`.`mv$g0` AS `s`, ROUND(SQRT(CASE WHEN `w`.`mv$s0` > 0 THEN CAST((`w`.`mv$s0` * `w`.`mv$s2`) - (`w`.`mv$s1` * `w`.`mv$s1`) AS DOUBLE) / (CAST(`w`.`mv$s0` AS DOUBLE) * `w`.`mv$s0`) END),4) AS `STDDEV(n)` FROM `test`.`w` `w` ORDER BY `w`.`mv$g0`
+# not rewritten, prepared
+# not rewritten, executed again
+SELECT s, STDDEV(n) * 3 FROM t GROUP BY s;
+# not rewritten
+SELECT * FROM (SELECT STDDEV(n) AS d, VAR_SAMP(c) FROM t GROUP BY s) x WHERE d > 0.5;
+# rewritten: SELECT * FROM (SELECT ROUND(SQRT(CASE WHEN SUM(`v`.`mv$s0`) > 0 THEN CAST((SUM(`v`.`mv$s0`) * SUM(`v`.`mv$s2`)) - (SUM(`v`.`mv$s1`) * SUM(`v`.`mv$s1`)) AS DOUBLE) / (CAST(SUM(`v`.`mv$s0`) AS DOUBLE) * SUM(`v`.`mv$s0`)) END),4) AS `d`, ROUND((CASE WHEN SUM(`v`.`mv$s5`) > 1 THEN CAST((SUM(`v`.`mv$s5`) * SUM(`v`.`mv$s7`)) - (SUM(`v`.`mv$s6`) * SUM(`v`.`mv$s6`)) AS DOUBLE) / (CAST(SUM(`v`.`mv$s5`) AS DOUBLE) * (SUM(`v`.`mv$s5`) - 1)) END),6) AS `VAR_SAMP(c)` FROM `test`.`v` `v` GROUP BY `v`.`mv$g0`) x WHERE d > 0.5
+# a column that is equal to itself is not NULL
+SELECT COUNT(*) FROM t WHERE n = n;
+# rewritten: SELECT CAST(COALESCE(SUM(`v`.`mv$count`),0) AS SIGNED) AS `COUNT(*)` FROM `test`.`v` `v` WHERE (`v`.`mv$g5` = `v`.`mv$g5`)
+# a group in a query on a view of the whole table
+CREATE MATERIALIZED VIEW x REFRESH MANUAL AS SELECT COUNT(*) AS c, SUM(n) AS s FROM t WHERE id > 100;
+SELECT COUNT(*), SUM(n) FROM t WHERE id > 100;
+# rewritten: SELECT `x`.`mv$count` AS `COUNT(*)`, `x`.`mv$s1` AS `SUM(n)` FROM `test`.`x` `x`
+SELECT COUNT(*), SUM(n) FROM t WHERE id > 100 GROUP BY 1 + 1;
+# not rewritten
+# GROUP BY orders the rows
+SELECT n, COUNT(*) FROM t GROUP BY n DESC;
+# rewritten: SELECT `v`.`mv$g5` AS `n`, CAST(COALESCE(SUM(`v`.`mv$count`),0) AS SIGNED) AS `COUNT(*)` FROM `test`.`v` `v` GROUP BY `v`.`mv$g5` DESC
+SELECT n, z, SUM(c) FROM t GROUP BY z, n LIMIT 3;
+# rewritten: SELECT `v`.`mv$g5` AS `n`, `v`.`mv$g3` AS `z`, SUM(`v`.`mv$s6`) AS `SUM(c)` FROM `test`.`v` `v` GROUP BY `v`.`mv$g3`, `v`.`mv$g5` LIMIT 3
+# columns that are not in GROUP BY
+SET sql_mode = CONCAT(@@sql_mode, ',ONLY_FULL_GROUP_BY');
+SELECT n + 1, COUNT(*) FROM t GROUP BY n + 1;
+# rewritten: SELECT `v`.`mv$g5` + 1 AS `n + 1`, CAST(COALESCE(SUM(`v`.`mv$count`),0) AS SIGNED) AS `COUNT(*)` FROM `test`.`v` `v` GROUP BY `v`.`mv$g5` + 1
+SELECT (n + 1) * 2, COUNT(*) FROM t GROUP BY n + 1;
+ERROR 42000: 'test.t.n' isn't in GROUP BY
+SELECT z, COUNT(*) FROM t GROUP BY n;
+ERROR 42000: 'test.t.z' isn't in GROUP BY
+SET sql_mode = DEFAULT;
+SELECT COUNT(*) FROM t GROUP BY n + 1 HAVING n + 1 > 0;
+ERROR 42S22: Unknown column 'n' in 'HAVING'
+DROP MATERIALIZED VIEW v;
+DROP MATERIALIZED VIEW w;
+DROP MATERIALIZED VIEW x;
+DROP TABLE t;

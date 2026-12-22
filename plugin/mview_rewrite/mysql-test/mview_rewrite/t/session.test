@@ -1,0 +1,149 @@
+--source include/have_innodb.inc
+--source include/not_embedded.inc
+--source include/no_protocol.inc
+--echo #
+--echo # Which statements and sessions have their queries rewritten
+--echo #
+SET NAMES utf8mb4;
+SET default_storage_engine=InnoDB;
+CREATE DATABASE d;
+CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, h INT, v INT NOT NULL);
+INSERT INTO t VALUES (1, 1, 1, 10), (2, 1, 2, 20), (3, 2, NULL, 30);
+CREATE MATERIALIZED VIEW mv REFRESH MANUAL AS
+  SELECT g, h, COUNT(*) AS n, SUM(v) AS s FROM t GROUP BY g, h;
+--let $q = SELECT g, SUM(v) FROM t GROUP BY g
+SET mview_rewrite_trace = ON;
+--echo # not a REFRESH MANUAL view, unless it is asked for
+eval $q;
+SET mview_rewrite_use_manual_views = ON;
+eval $q;
+SELECT SQL_NO_CACHE g, SUM(v) FROM t GROUP BY g;
+--echo # locking reads, INTO, SET STATEMENT, hints, comments that are executed
+eval $q FOR UPDATE;
+eval $q LOCK IN SHARE MODE;
+SELECT SUM(v) INTO @a FROM t;
+SELECT SUM(v) FROM t INTO @a;
+SELECT @a;
+SET STATEMENT max_statement_time = 10 FOR SELECT g, SUM(v) FROM t GROUP BY g;
+SELECT * FROM (SELECT g, /*! SUM(v) */ FROM t GROUP BY g) x;
+SELECT g, SUM(v) FROM t GROUP BY g LIMIT ROWS EXAMINED 1000;
+SELECT g, SUM(v) FROM t IGNORE INDEX (PRIMARY) GROUP BY g;
+--echo # a table of its own with the name of the base table
+CREATE TEMPORARY TABLE t (g INT, v INT);
+eval $q;
+--error ER_NO_SUCH_TABLE
+SELECT g, SUM(v) FROM d.t GROUP BY g;
+SELECT g, SUM(v) FROM test.t GROUP BY g;
+DROP TEMPORARY TABLE t;
+CREATE TEMPORARY TABLE mv (g INT, v INT);
+eval $q;
+DROP TEMPORARY TABLE mv;
+--echo # LOCK TABLES
+LOCK TABLES t READ;
+eval $q;
+UNLOCK TABLES;
+--echo # isolation levels, transactions
+SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE;
+eval $q;
+SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+BEGIN;
+eval $q;
+INSERT INTO t VALUES (4, 1, 1, 1000);
+eval $q;
+ROLLBACK;
+--echo # variables that change values
+SET div_precision_increment = 6;
+eval $q;
+SET div_precision_increment = DEFAULT;
+SET sql_mode = 'ANSI_QUOTES';
+eval $q;
+SET sql_mode = 'ORACLE';
+eval $q;
+SET sql_mode = 'ONLY_FULL_GROUP_BY';
+eval $q;
+SET sql_mode = DEFAULT;
+SET character_set_client = 'cp932';
+eval $q;
+SET NAMES latin1;
+eval $q;
+SET NAMES utf8mb4;
+--echo # a function, a trigger and a view (of the other kind) are not
+CREATE FUNCTION f() RETURNS INT RETURN (SELECT SUM(v) FROM t);
+SELECT f();
+DROP FUNCTION f;
+CREATE VIEW vw AS SELECT g, SUM(v) AS s FROM t GROUP BY g;
+SELECT * FROM vw;
+DROP VIEW vw;
+--echo # other statements
+CREATE TABLE t2 AS SELECT g, SUM(v) AS s FROM t GROUP BY g;
+INSERT INTO t2 SELECT g, SUM(v) FROM t GROUP BY g;
+DROP TABLE t2;
+SET mview_rewrite_trace = OFF;
+--echo # EXPLAIN shows the plan of the rewritten statement
+--replace_column 9 #
+eval EXPLAIN $q;
+--replace_column 9 #
+eval EXPLAIN EXTENDED $q;
+--replace_regex /"(cost|r_[a-z_]*ms|loops|r_[a-z_]*|query_[a-z]*)": [^,]*/"\1": #/
+eval EXPLAIN FORMAT=JSON $q;
+--disable_result_log
+eval ANALYZE $q;
+eval ANALYZE FORMAT=JSON $q;
+--enable_result_log
+SHOW WARNINGS;
+
+--echo # privileges: SELECT on the view and on the base tables is needed
+USE d;
+CREATE TABLE t AS SELECT * FROM test.t;
+CREATE MATERIALIZED VIEW mv REFRESH MANUAL AS
+  SELECT g, COUNT(*) AS n, SUM(v) AS s FROM t GROUP BY g;
+CREATE USER u@localhost;
+GRANT SELECT ON d.t TO u@localhost;
+connect (con, localhost, u,, d);
+SET mview_rewrite_use_manual_views = ON, mview_rewrite_trace = ON;
+eval $q;
+eval PREPARE p FROM '$q';
+EXECUTE p;
+connection default;
+GRANT SELECT ON d.mv TO u@localhost;
+connection con;
+eval $q;
+EXECUTE p;
+SELECT g, COUNT(*) FROM t GROUP BY g;
+connection default;
+REVOKE SELECT ON d.mv FROM u@localhost;
+connection con;
+EXECUTE p;
+connection default;
+GRANT SELECT ON d.mv TO u@localhost;
+REVOKE SELECT ON d.t FROM u@localhost;
+GRANT SELECT (g) ON d.t TO u@localhost;
+connection con;
+--error ER_COLUMNACCESS_DENIED_ERROR
+eval $q;
+--error ER_COLUMNACCESS_DENIED_ERROR
+EXECUTE p;
+SELECT g, COUNT(*) FROM t GROUP BY g;
+disconnect con;
+connection default;
+DROP USER u@localhost;
+DROP MATERIALIZED VIEW mv;
+DROP TABLE t;
+USE test;
+
+--echo # another current database; names that need quotes
+USE d;
+SELECT g, SUM(v) FROM test.t GROUP BY g;
+CREATE TABLE `a``b` (`x y` INT NOT NULL, `é` INT);
+INSERT INTO `a``b` VALUES (1, 2), (1, 3);
+CREATE MATERIALIZED VIEW `v``w` REFRESH MANUAL AS
+  SELECT `x y`, SUM(`é`) AS `ß"` FROM `a``b` GROUP BY `x y`;
+SELECT `x y` AS `n``m`, SUM(`é`) FROM `a``b` GROUP BY `x y`;
+SET NAMES latin1;
+SELECT `x y`, COUNT(*) FROM `a``b` GROUP BY `x y`;
+SET NAMES utf8mb4;
+DROP MATERIALIZED VIEW `v``w`;
+USE test;
+DROP DATABASE d;
+DROP MATERIALIZED VIEW mv;
+DROP TABLE t;

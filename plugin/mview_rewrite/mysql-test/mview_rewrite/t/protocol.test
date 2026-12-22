@@ -1,0 +1,65 @@
+--source include/have_innodb.inc
+--source include/no_view_protocol.inc
+--echo #
+--echo # The same results and types with and without views; to be run with
+--echo # --ps-protocol and --cursor-protocol as well
+--echo #
+SET NAMES utf8mb4;
+SET default_storage_engine=InnoDB;
+CREATE TABLE t (id INT PRIMARY KEY, g INT, u BIGINT UNSIGNED, dc DECIMAL(9,3),
+  db DOUBLE, s VARCHAR(9), c CHAR(4), d DATE, dt DATETIME(3), tm TIME, y YEAR,
+  e ENUM('q','p'), b VARBINARY(5));
+INSERT INTO t VALUES
+  (1, 1, 1, 1.5, 0.25, 'aé', 'x', '2025-01-01', '2025-01-01 10:00:00.123', '10:00', 2025, 'q', x'00ff'),
+  (2, 1, 18446744073709551615, -2.125, 1e10, 'b', 'y', '2025-01-02', '2025-01-02', '-11:00', 2024, 'p', x'01'),
+  (3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+CREATE MATERIALIZED VIEW v REFRESH MANUAL AS SELECT * FROM t WHERE id > 0;
+CREATE MATERIALIZED VIEW w REFRESH MANUAL AS
+  SELECT g, s, d, dt, tm, y, e, b, c, COUNT(*) AS n, SUM(u) AS su, SUM(dc) AS sdc,
+         SUM(db) AS sdb, MIN(dc) AS m, MAX(dt) AS x, COUNT(u) AS cu, COUNT(dc) AS cdc
+  FROM t GROUP BY g, s, d, dt, tm, y, e, b, c;
+SET mview_rewrite_use_manual_views = ON;
+--let $i = 6
+while ($i)
+{
+  if ($i == 6)
+  {
+    --let $q = SELECT * FROM t WHERE id > 0 ORDER BY id
+  }
+  if ($i == 5)
+  {
+    --let $q = SELECT g, s, d, dt, tm, y, e, HEX(b), c, COUNT(*), SUM(u) FROM t GROUP BY g, s, d, dt, tm, y, e, b, c
+  }
+  if ($i == 4)
+  {
+    --let $q = SELECT g, COUNT(*), SUM(u), SUM(dc), AVG(dc), SUM(db), MIN(dc), MAX(dt) FROM t GROUP BY g
+  }
+  if ($i == 3)
+  {
+    --let $q = SELECT COUNT(*), AVG(u), MAX(s), MIN(tm) FROM t WHERE d >= '2025-01-01'
+  }
+  if ($i == 2)
+  {
+    --let $q = SELECT x.g, x.n, t.dc FROM (SELECT g, COUNT(*) AS n FROM t GROUP BY g) x, t WHERE t.g = x.g ORDER BY t.id
+  }
+  if ($i == 1)
+  {
+    --let $q = SELECT DISTINCT g, y FROM t WHERE y > 2000 ORDER BY g, y
+  }
+  SET mview_rewrite_enabled = OFF;
+  eval $q;
+  SET mview_rewrite_enabled = ON;
+  --let $before = query_get_value(SHOW GLOBAL STATUS LIKE 'Mview_rewrite_rewritten', Value, 1)
+  --disable_warnings
+  eval $q;
+  --enable_warnings
+  --let $after = query_get_value(SHOW GLOBAL STATUS LIKE 'Mview_rewrite_rewritten', Value, 1)
+  if ($before == $after)
+  {
+    --echo # not rewritten
+  }
+  --dec $i
+}
+DROP MATERIALIZED VIEW v;
+DROP MATERIALIZED VIEW w;
+DROP TABLE t;

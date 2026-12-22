@@ -1,0 +1,158 @@
+--source include/have_innodb.inc
+--source include/no_protocol.inc
+--echo #
+--echo # Prepared statements: the rewrite is made when the statement is executed,
+--echo # and checked at every execution
+--echo #
+SET default_storage_engine=InnoDB;
+CREATE TABLE s (id INT PRIMARY KEY, region VARCHAR(10) NOT NULL, product INT,
+  amount DECIMAL(10,2) NOT NULL, d DATE NOT NULL)
+  DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+INSERT INTO s VALUES (1, 'north', 1, 10, '2025-01-01'),
+  (2, 'north', 2, 5.5, '2025-01-02'), (3, 'south', 1, 7.25, '2025-02-01'),
+  (4, 'east', NULL, 1, '2025-02-03');
+SET mview_rewrite_use_manual_views = ON;
+
+PREPARE p1 FROM 'SELECT region, SUM(amount) FROM s WHERE product = ? GROUP BY region';
+PREPARE p2 FROM 'SELECT product, COUNT(*) FROM s WHERE region IN (?, ?) GROUP BY product ORDER BY product LIMIT ?';
+SET @one = 1, @n = 'north', @e = 'EAST', @lim = 2, @null = NULL;
+--echo # no view yet
+EXECUTE p1 USING @one;
+CREATE MATERIALIZED VIEW v REFRESH MANUAL AS
+  SELECT region, product, COUNT(*) AS n, SUM(amount) AS total FROM s
+  GROUP BY region, product;
+--echo # a view that was made after the statement
+EXECUTE p1 USING @one;
+EXECUTE p1 USING @one;
+EXECUTE p2 USING @n, @e, @lim;
+--echo # parameters of other types, and NULL
+EXECUTE p1 USING '1';
+EXECUTE p1 USING 1.0;
+EXECUTE p1 USING @null;
+EXECUTE p1 USING 2 - 1;
+EXECUTE p2 USING 'south', NULL, 10;
+--error ER_WRONG_ARGUMENTS
+EXECUTE p1;
+
+--echo # the view has the data of its last refresh
+INSERT INTO s VALUES (5, 'north', 1, 100, '2025-03-01');
+EXECUTE p1 USING @one;
+REFRESH MATERIALIZED VIEW v;
+EXECUTE p1 USING @one;
+--echo # the view is dropped
+DROP MATERIALIZED VIEW v;
+EXECUTE p1 USING @one;
+--echo # another view with its name
+CREATE MATERIALIZED VIEW v REFRESH MANUAL AS
+  SELECT product, region, SUM(amount) AS total, COUNT(*) AS n FROM s
+  WHERE product > 0 GROUP BY product, region;
+EXECUTE p1 USING 2;
+--echo # a value that is not known when the statement is rewritten does not
+--echo # match the condition of the view
+CREATE MATERIALIZED VIEW v2 REFRESH MANUAL AS
+  SELECT region, SUM(amount) AS total FROM s WHERE product = 1
+  GROUP BY region;
+DROP MATERIALIZED VIEW v;
+EXECUTE p1 USING @one;
+PREPARE p3 FROM 'SELECT region, SUM(amount) FROM s WHERE product = 1 GROUP BY region';
+EXECUTE p3;
+--echo # a changed session
+SET mview_rewrite_use_manual_views = OFF;
+EXECUTE p3;
+SET mview_rewrite_use_manual_views = ON;
+EXECUTE p3;
+SET mview_rewrite_enabled = OFF;
+EXECUTE p3;
+SET mview_rewrite_enabled = ON;
+--echo # the transaction has changes that the view does not have
+BEGIN;
+EXECUTE p3;
+UPDATE s SET amount = 0 WHERE id = 1;
+EXECUTE p3;
+ROLLBACK;
+EXECUTE p3;
+
+--echo # temporary tables with the names of the view and of the base table
+CREATE TEMPORARY TABLE v2 (a INT);
+EXECUTE p3;
+DROP TEMPORARY TABLE v2;
+EXECUTE p3;
+CREATE TEMPORARY TABLE s (region INT, product INT, amount INT);
+EXECUTE p3;
+DROP TEMPORARY TABLE s;
+--echo # (the columns were those of the temporary table)
+EXECUTE p3;
+EXECUTE p3;
+
+--echo # a changed base table: the refresh is needed before the view is used
+PREPARE p4 FROM 'SELECT * FROM s WHERE product = 1';
+CREATE MATERIALIZED VIEW v3 REFRESH MANUAL AS SELECT * FROM s WHERE product = 1;
+EXECUTE p4;
+ALTER TABLE s ADD COLUMN x INT NOT NULL DEFAULT 5;
+EXECUTE p4;
+EXECUTE p3;
+ALTER TABLE s MODIFY amount DECIMAL(12,3) NOT NULL;
+--echo # the values of the view have other types: not used
+EXECUTE p3;
+DROP MATERIALIZED VIEW v2;
+DROP MATERIALIZED VIEW v3;
+
+--echo # a prepared statement with parameters in a CTE and around it
+CREATE MATERIALIZED VIEW v REFRESH MANUAL AS
+  SELECT region, product, COUNT(*) AS n, SUM(amount) AS total FROM s
+  GROUP BY region, product;
+PREPARE p5 FROM 'WITH t AS (SELECT region, SUM(amount) AS a FROM s WHERE product = ? GROUP BY region) SELECT ? AS tag, t.* FROM t WHERE a > ? ORDER BY region';
+EXECUTE p5 USING 1, 'x?', 8;
+EXECUTE p5 USING 2, "y'", 1;
+EXECUTE IMMEDIATE 'SELECT ?, region, n FROM (SELECT region, COUNT(*) AS n FROM s WHERE product < ? GROUP BY region) t WHERE n > ?' USING 'a', 2, 0;
+--echo # question marks that are not parameters
+PREPARE p6 FROM "SELECT '?' AS q, /* ? */ `c?` FROM (SELECT product AS `c?`, COUNT(*) FROM s WHERE region <> '?' AND product < ? GROUP BY product) t -- ?";
+EXECUTE p6 USING 5;
+--echo # EXPLAIN
+PREPARE p7 FROM 'EXPLAIN SELECT product, SUM(amount) FROM s WHERE region = ? GROUP BY product';
+EXECUTE p7 USING 'north';
+--echo # the text in the logs is the one of the statement
+SET @old_output = @@GLOBAL.log_output, @old_log = @@GLOBAL.general_log;
+--disable_result_log
+EXECUTE p1 USING 77;
+--enable_result_log
+SET GLOBAL log_output = 'TABLE', general_log = ON;
+EXECUTE p1 USING 77;
+SET GLOBAL general_log = OFF;
+SELECT command_type, argument FROM mysql.general_log WHERE argument LIKE '%77%';
+TRUNCATE mysql.general_log;
+SET GLOBAL log_output = @old_output, general_log = @old_log;
+
+--echo # a cursor of a stored procedure, and dynamic SQL in it
+DELIMITER $$;
+CREATE PROCEDURE pr()
+BEGIN
+  DECLARE a DECIMAL(12,3);
+  DECLARE c CURSOR FOR SELECT SUM(amount) FROM s WHERE product = 1;
+  OPEN c; FETCH c INTO a; CLOSE c;
+  SELECT a;
+  EXECUTE IMMEDIATE 'SELECT SUM(amount) FROM s WHERE product = ?' USING 1;
+END$$
+DELIMITER ;$$
+CALL pr();
+CALL pr();
+DROP PROCEDURE pr;
+
+--echo # the plugin goes away and comes back while statements are prepared
+UNINSTALL SONAME 'mview_rewrite';
+EXECUTE p1 USING 1;
+INSTALL SONAME 'mview_rewrite';
+SET mview_rewrite_use_manual_views = ON;
+EXECUTE p1 USING 1;
+EXECUTE p1 USING 1;
+UNINSTALL SONAME 'mview_rewrite';
+DEALLOCATE PREPARE p1;
+INSTALL SONAME 'mview_rewrite';
+DEALLOCATE PREPARE p2;
+DEALLOCATE PREPARE p3;
+DEALLOCATE PREPARE p4;
+DEALLOCATE PREPARE p5;
+DEALLOCATE PREPARE p6;
+DEALLOCATE PREPARE p7;
+DROP MATERIALIZED VIEW v;
+DROP TABLE s;

@@ -33,6 +33,7 @@ eval CREATE MATERIALIZED VIEW vt ENGINE=InnoDB AS $sel_vt;
 eval CREATE MATERIALIZED VIEW vk ENGINE=InnoDB AS $sel_vk;
 eval CREATE MATERIALIZED VIEW va ENGINE=InnoDB AS $sel_va;
 --disable_warnings
+--let $errors_before= query_get_value(SHOW GLOBAL STATUS LIKE 'Mview_refresh_apply_errors', Value, 1)
 INSERT INTO t (id) VALUES (1);
 INSERT INTO t VALUES (2, -128, 255, -32768, 65535, -8388608, 16777215, -2147483648, 4294967295,
   -9223372036854775808, 18446744073709551615, 42, -1.5e-30, 1.7976931348623157e308,
@@ -96,7 +97,9 @@ DELETE FROM t WHERE id = 2;
 --let $mview_select= $sel_va
 --source ../include/check.inc
 --echo # nothing was refreshed: every change was applied by rows
-SHOW GLOBAL STATUS LIKE 'Mview_refresh_apply_errors';
+# (the first refresh of a view may have been the victim of a deadlock)
+--let $errors= `SELECT variable_value - $errors_before FROM information_schema.global_status WHERE variable_name = 'Mview_refresh_apply_errors'`
+--echo apply errors: $errors
 SHOW GLOBAL STATUS LIKE 'Mview_refresh_stale_views';
 DROP MATERIALIZED VIEW vt, vk, va;
 DROP TABLE t, k;

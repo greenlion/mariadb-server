@@ -1,0 +1,90 @@
+--source include/have_innodb.inc
+--source include/no_protocol.inc
+--echo #
+--echo # Values that are equal but not the same, and values that are shown in
+--echo # another way when they come from a view
+--echo #
+SET NAMES utf8mb4;
+SET default_storage_engine=InnoDB;
+SET mview_rewrite_use_manual_views = ON;
+CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(5), b VARCHAR(5) COLLATE utf8mb4_nopad_bin,
+  e ENUM('z', 'y', 'x'), z INT(5) ZEROFILL, bt BIT(3), n INT, c DECIMAL(6,2),
+  u BIGINT UNSIGNED) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+INSERT INTO t VALUES (1, 'a', 'a', 'z', 1, 1, 1, 1.5, 1),
+  (2, 'A', 'a ', 'y', 2, 2, 2, 2.25, 2), (3, 'a ', 'A', 'x', 3, 3, 3, 7, 3),
+  (4, 'b', 'b', 'x', NULL, 7, NULL, NULL, 18446744073709551615),
+  (5, NULL, NULL, NULL, 3, NULL, 5, 0, NULL);
+CREATE MATERIALIZED VIEW v REFRESH MANUAL AS
+  SELECT s, b, e, z, bt, n, COUNT(*) AS cnt, STDDEV(n) AS d, MIN(z) AS mz,
+         MAX(e) AS me, VAR_SAMP(c) AS vc, SUM(c) AS sc
+  FROM t GROUP BY s, b, e, z, bt, n;
+CREATE MATERIALIZED VIEW w REFRESH MANUAL AS
+  SELECT s, COUNT(*) AS cnt, SUM(n) AS sn, STDDEV(n) AS d FROM t GROUP BY s;
+--echo # the strings of a group are not all the same: only comparisons
+--let $mvr_query = SELECT COUNT(*) FROM t WHERE s = 'A'
+--source ../include/check.inc
+--let $mvr_query = SELECT COUNT(*), COUNT(DISTINCT s) FROM t WHERE s IS NOT NULL
+--source ../include/check.inc
+--let $mvr_query = SELECT COUNT(*) FROM t WHERE BINARY s = 'A'
+--source ../include/check.inc
+--let $mvr_query = SELECT COUNT(*) FROM t WHERE s = 'A' COLLATE utf8mb4_bin
+--source ../include/check.inc
+--let $mvr_query = SELECT HEX(s), COUNT(*) FROM t GROUP BY HEX(s)
+--source ../include/check.inc
+--let $mvr_query = SELECT COUNT(DISTINCT HEX(s)) FROM t
+--source ../include/check.inc
+--let $mvr_query = SELECT COUNT(*) FROM t WHERE s LIKE 'a'
+--source ../include/check.inc
+--echo # those of a binary collation are
+--let $mvr_query = SELECT HEX(b), COUNT(*) FROM t WHERE LENGTH(b) < 5 GROUP BY HEX(b)
+--source ../include/check.inc
+--echo # ENUM, ZEROFILL, BIT
+--let $mvr_query = SELECT e, e + 0, COUNT(*) FROM t GROUP BY e ORDER BY e
+--source ../include/check.inc
+--let $mvr_query = SELECT MAX(e) FROM t
+--source ../include/check.inc
+--let $mvr_query = SELECT z, COUNT(*), CONCAT(z) FROM t GROUP BY z
+--source ../include/check.inc
+--let $mvr_query = SELECT MIN(z) FROM t
+--source ../include/check.inc
+--let $mvr_query = SELECT bt + 0, COUNT(*) FROM t GROUP BY bt
+--source ../include/check.inc
+--echo # STDDEV has a number of decimals (the values of a prepared statement may be
+--echo # sent as they are, not rounded)
+--let $mvr_query = SELECT s, STDDEV(n) FROM t GROUP BY s
+--source ../include/check.inc
+--let $mvr_query = SELECT s, STDDEV(n) * 3 FROM t GROUP BY s
+--source ../include/check.inc
+--let $mvr_query = SELECT * FROM (SELECT STDDEV(n) AS d, VAR_SAMP(c) FROM t GROUP BY s) x WHERE d > 0.5
+--source ../include/check.inc
+--echo # a column that is equal to itself is not NULL
+--let $mvr_query = SELECT COUNT(*) FROM t WHERE n = n
+--source ../include/check.inc
+--echo # a group in a query on a view of the whole table
+CREATE MATERIALIZED VIEW x REFRESH MANUAL AS SELECT COUNT(*) AS c, SUM(n) AS s FROM t WHERE id > 100;
+--let $mvr_query = SELECT COUNT(*), SUM(n) FROM t WHERE id > 100
+--source ../include/check.inc
+--let $mvr_query = SELECT COUNT(*), SUM(n) FROM t WHERE id > 100 GROUP BY 1 + 1
+--source ../include/check.inc
+--echo # GROUP BY orders the rows
+--let $mvr_ordered = 1
+--let $mvr_query = SELECT n, COUNT(*) FROM t GROUP BY n DESC
+--source ../include/check.inc
+--let $mvr_query = SELECT n, z, SUM(c) FROM t GROUP BY z, n LIMIT 3
+--source ../include/check.inc
+--let $mvr_ordered = 0
+--echo # columns that are not in GROUP BY
+SET sql_mode = CONCAT(@@sql_mode, ',ONLY_FULL_GROUP_BY');
+--let $mvr_query = SELECT n + 1, COUNT(*) FROM t GROUP BY n + 1
+--source ../include/check.inc
+--error ER_WRONG_FIELD_WITH_GROUP
+SELECT (n + 1) * 2, COUNT(*) FROM t GROUP BY n + 1;
+--error ER_WRONG_FIELD_WITH_GROUP
+SELECT z, COUNT(*) FROM t GROUP BY n;
+SET sql_mode = DEFAULT;
+--error ER_BAD_FIELD_ERROR
+SELECT COUNT(*) FROM t GROUP BY n + 1 HAVING n + 1 > 0;
+DROP MATERIALIZED VIEW v;
+DROP MATERIALIZED VIEW w;
+DROP MATERIALIZED VIEW x;
+DROP TABLE t;
