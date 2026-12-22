@@ -69,15 +69,24 @@ SELECT 1.50 MEMBER OF ('[1.5]') AS r1,
        0.1e0 MEMBER OF ('[0.1]') AS r4,
        0.1e0 MEMBER OF ('[0.10000000000000001]') AS r5;
 
---echo # The shortest decimal for a double is not always the number written:
---echo # FLOAT values, results of arithmetic, literals with more digits than
---echo # a double holds, and integers above 2^53 stored in a DOUBLE
-create table t2 (f float, d double);
-insert into t2 values (0.1, 0.1);
-SELECT JSON_QUOTE(f) AS f_text,
-       f MEMBER OF ('[0.1]') AS f_01,
+--echo # MDEV-43505 A FLOAT is printed as SELECT and JSON_ARRAY() print it
+--echo # (6 significant digits, or its fixed number of decimals), not as
+--echo # the double it converts to
+create table t2 (f float, f2 float(5,2));
+insert into t2 values (1.1, 1.1), (2.5, 2.5), (0.1, 0.1), (16777217, 0);
+SELECT f, JSON_QUOTE(f), JSON_ARRAY(f), f MEMBER OF (JSON_ARRAY(f)) AS fm,
+       f MEMBER OF ('[1.1,2.5,0.1]') AS fm2,
        f MEMBER OF ('[0.10000000149011612]') AS f_long,
-       JSON_QUOTE(d) AS d_text,
+       JSON_QUOTE(f2), f2 MEMBER OF ('[1.1,2.5,0.1,0]') AS f2m
+FROM t2 ORDER BY f;
+drop table t2;
+
+--echo # The shortest decimal for a double is not always the number written:
+--echo # results of arithmetic, literals with more digits than a double
+--echo # holds, and integers above 2^53 stored in a DOUBLE
+create table t2 (d double);
+insert into t2 values (0.1);
+SELECT JSON_QUOTE(d) AS d_text,
        d MEMBER OF ('[0.1]') AS d_01
 FROM t2;
 drop table t2;
