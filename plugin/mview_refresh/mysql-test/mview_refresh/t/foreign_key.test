@@ -1,0 +1,85 @@
+--source include/have_innodb.inc
+--source include/have_binlog_format_row.inc
+call mtr.add_suppression("MVIEW_REFRESH");
+
+--echo #
+--echo # Foreign keys: InnoDB does not write the rows of a cascade to the binary log
+--echo #
+CREATE TABLE g (id INT PRIMARY KEY, n INT) ENGINE=InnoDB;
+CREATE TABLE p (id INT PRIMARY KEY, g_id INT, v INT, FOREIGN KEY (g_id) REFERENCES g (id) ON DELETE CASCADE ON UPDATE CASCADE) ENGINE=InnoDB;
+CREATE TABLE c (id INT PRIMARY KEY, p_id INT, w INT, FOREIGN KEY (p_id) REFERENCES p (id) ON DELETE CASCADE ON UPDATE SET NULL) ENGINE=InnoDB;
+INSERT INTO g VALUES (1, 1), (2, 2), (3, 3);
+INSERT INTO p VALUES (10, 1, 1), (11, 1, 2), (20, 2, 3), (30, 3, 4);
+INSERT INTO c VALUES (100, 10, 1), (101, 10, 2), (110, 11, 3), (200, 20, 4), (300, 30, 5), (301, NULL, 6);
+--let $sel_vc= SELECT c.id, c.p_id, c.w FROM c
+--let $sel_vj= SELECT p.id, p.g_id, c.id AS cid, c.w FROM p LEFT JOIN c ON c.p_id = p.id
+--let $sel_va= SELECT p_id, COUNT(*) AS n, SUM(w) AS s FROM c GROUP BY p_id
+eval CREATE MATERIALIZED VIEW vc ENGINE=InnoDB AS $sel_vc;
+eval CREATE MATERIALIZED VIEW vj ENGINE=InnoDB AS $sel_vj;
+eval CREATE MATERIALIZED VIEW va ENGINE=InnoDB AS $sel_va;
+--let $mview= vc
+--let $mview_select= $sel_vc
+--source ../include/check.inc
+--let $mview= vj
+--let $mview_select= $sel_vj
+--source ../include/check.inc
+--let $mview= va
+--let $mview_select= $sel_va
+--source ../include/check.inc
+--echo # the parent of the table
+DELETE FROM p WHERE id = 11;
+--let $mview= vc
+--let $mview_select= $sel_vc
+--source ../include/check.inc
+--let $mview= vj
+--let $mview_select= $sel_vj
+--source ../include/check.inc
+--let $mview= va
+--let $mview_select= $sel_va
+--source ../include/check.inc
+UPDATE p SET id = 21 WHERE id = 20;
+--let $mview= vc
+--let $mview_select= $sel_vc
+--source ../include/check.inc
+--let $mview= vj
+--let $mview_select= $sel_vj
+--source ../include/check.inc
+--let $mview= va
+--let $mview_select= $sel_va
+--source ../include/check.inc
+--echo # the parent of the parent, which no view reads
+DELETE FROM g WHERE id = 1;
+--let $mview= vc
+--let $mview_select= $sel_vc
+--source ../include/check.inc
+--let $mview= vj
+--let $mview_select= $sel_vj
+--source ../include/check.inc
+--let $mview= va
+--let $mview_select= $sel_va
+--source ../include/check.inc
+UPDATE g SET id = 33 WHERE id = 3;
+--let $mview= vc
+--let $mview_select= $sel_vc
+--source ../include/check.inc
+--let $mview= vj
+--let $mview_select= $sel_vj
+--source ../include/check.inc
+--let $mview= va
+--let $mview_select= $sel_va
+--source ../include/check.inc
+--echo # other changes of a parent
+UPDATE g SET n = n + 1;
+INSERT INTO g VALUES (5, 5);
+--let $mview= vc
+--let $mview_select= $sel_vc
+--source ../include/check.inc
+--let $mview= vj
+--let $mview_select= $sel_vj
+--source ../include/check.inc
+--let $mview= va
+--let $mview_select= $sel_va
+--source ../include/check.inc
+SELECT * FROM vc ORDER BY id;
+DROP MATERIALIZED VIEW vc, vj, va;
+DROP TABLE c, p, g;

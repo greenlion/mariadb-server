@@ -1,0 +1,7 @@
+--echo #
+--echo # SYNCHRONOUS materialized views in Aria of tables in Aria
+--echo #
+--source include/have_innodb.inc
+--let $view_engine= Aria
+--let $base_engine= Aria
+--source ../include/nopk.inc

@@ -1,0 +1,31 @@
+--source include/have_innodb.inc
+--echo #
+--echo # A statement that cannot lock everything leaves nothing locked
+--echo #
+CREATE TABLE t1 (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+CREATE TABLE t2 (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1, 1);
+INSERT INTO t2 VALUES (1, 1);
+CREATE MATERIALIZED VIEW a ENGINE=InnoDB REFRESH MANUAL AS
+  SELECT t1.id, t1.v, t2.v AS v2 FROM t1 JOIN t2 ON t1.id = t2.id;
+--connect (w,localhost,root)
+BEGIN;
+UPDATE t2 SET v = 2;
+--connection default
+SET lock_wait_timeout= 1;
+--error ER_LOCK_WAIT_TIMEOUT
+REFRESH MATERIALIZED VIEW a;
+--error ER_LOCK_WAIT_TIMEOUT
+CREATE MATERIALIZED VIEW b ENGINE=InnoDB REFRESH MANUAL AS
+  SELECT t1.id, t2.v AS v2 FROM t1 JOIN t2 ON t1.id = t2.id;
+--connection w
+SET lock_wait_timeout= 1;
+SELECT * FROM a;
+UPDATE t1 SET v = 2;
+COMMIT;
+--connection default
+REFRESH MATERIALIZED VIEW a;
+SELECT * FROM a;
+--disconnect w
+DROP MATERIALIZED VIEW a;
+DROP TABLE t1, t2;

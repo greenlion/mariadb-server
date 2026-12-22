@@ -1,0 +1,123 @@
+--source include/have_innodb.inc
+--source include/have_binlog_format_row.inc
+call mtr.add_suppression("MVIEW_REFRESH");
+
+--echo #
+--echo # KILL of the daemon, locks that other sessions hold, views in many schemas
+--echo #
+CREATE TABLE t (id INT PRIMARY KEY, g INT, v INT) ENGINE=InnoDB;
+INSERT INTO t VALUES (1, 1, 1), (2, 1, 2), (3, 2, 3);
+--let $sel_v= SELECT id, g, v FROM t
+--let $sel_a= SELECT g, COUNT(*) AS n, SUM(v) AS s, MAX(v) AS m FROM t GROUP BY g
+eval CREATE MATERIALIZED VIEW v ENGINE=InnoDB AS $sel_v;
+eval CREATE MATERIALIZED VIEW a ENGINE=InnoDB AS $sel_a;
+--let $mview= v
+--let $mview_select= $sel_v
+--source ../include/check.inc
+--let $mview= a
+--let $mview_select= $sel_a
+--source ../include/check.inc
+--let $id= `SELECT id FROM information_schema.processlist WHERE info IS NULL AND user = 'system user' AND command = 'Daemon' AND state LIKE '%binary log%' LIMIT 1`
+--echo # threads of the server cannot be killed
+if (!$id)
+{
+  SHOW PROCESSLIST;
+  --die The daemon was not found
+}
+--replace_result $id ID
+--error ER_NO_SUCH_THREAD
+eval KILL $id;
+INSERT INTO t VALUES (4, 2, 4);
+--let $mview= v
+--let $mview_select= $sel_v
+--source ../include/check.inc
+--let $mview= a
+--let $mview_select= $sel_a
+--source ../include/check.inc
+--echo # a session that writes the base table holds back the aggregate view only
+--connect (w,localhost,root)
+BEGIN;
+UPDATE t SET v = v + 100 WHERE id = 1;
+--connection default
+INSERT INTO t VALUES (5, 3, 5);
+--let $wait_condition= SELECT COUNT(*) = 5 FROM v
+--source include/wait_condition.inc
+--echo # writers do not wait for the daemon
+UPDATE t SET v = v + 1 WHERE id = 5;
+--connection w
+COMMIT;
+--connection default
+--let $mview= v
+--let $mview_select= $sel_v
+--source ../include/check.inc
+--let $mview= a
+--let $mview_select= $sel_a
+--source ../include/check.inc
+--echo # a deadlock of a refresh with a transaction: the daemon gives way
+CREATE TABLE t2 (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO t2 VALUES (1, 1), (2, 2);
+--let $sel_j= SELECT t.id, t.v, t2.v AS v2 FROM t JOIN t2 ON t2.id = t.id
+eval CREATE MATERIALIZED VIEW j ENGINE=InnoDB AS $sel_j;
+--let $mview= j
+--let $mview_select= $sel_j
+--source ../include/check.inc
+--connection w
+BEGIN;
+INSERT INTO t2 VALUES (3, 3);
+--connection default
+ALTER TABLE t ADD COLUMN x INT;
+--let $wait_condition= SELECT COUNT(*) > 0 FROM information_schema.processlist WHERE command = 'Daemon' AND state = 'Waiting for table metadata lock'
+--source include/wait_condition.inc
+--connection w
+INSERT INTO t (id, g, v) VALUES (100, 1, 1);
+UPDATE t2 SET v = 5 WHERE id = 1;
+COMMIT;
+--connection default
+--source ../include/check.inc
+ALTER TABLE t DROP COLUMN x;
+DROP MATERIALIZED VIEW j;
+DROP TABLE t2;
+--echo # LOCK TABLES ... READ of the views
+--connection w
+LOCK TABLES v READ, a READ;
+--connection default
+INSERT INTO t VALUES (6, 3, 6);
+--connection w
+UNLOCK TABLES;
+--connection default
+--let $mview= v
+--let $mview_select= $sel_v
+--source ../include/check.inc
+--let $mview= a
+--let $mview_select= $sel_a
+--source ../include/check.inc
+--echo # FLUSH TABLES WITH READ LOCK, read_only
+FLUSH TABLES WITH READ LOCK;
+UNLOCK TABLES;
+SET GLOBAL read_only= 1;
+INSERT INTO t VALUES (7, 3, 7);
+--let $mview= v
+--let $mview_select= $sel_v
+--source ../include/check.inc
+--let $mview= a
+--let $mview_select= $sel_a
+--source ../include/check.inc
+SET GLOBAL read_only= 0;
+--echo # renamed and dropped with its schema
+CREATE DATABASE d1;
+CREATE TABLE d1.t LIKE t;
+CREATE MATERIALIZED VIEW d1.v ENGINE=InnoDB AS SELECT id FROM d1.t;
+INSERT INTO d1.t VALUES (1, 1, 1);
+DROP DATABASE d1;
+INSERT INTO t VALUES (8, 3, 8);
+--let $mview= v
+--let $mview_select= $sel_v
+--source ../include/check.inc
+--let $mview= a
+--let $mview_select= $sel_a
+--source ../include/check.inc
+SHOW GLOBAL STATUS LIKE 'Mview_refresh_stale_views';
+SHOW GLOBAL STATUS LIKE 'Mview_refresh_maintained_views';
+--disconnect w
+DROP MATERIALIZED VIEW v, a;
+DROP TABLE t;

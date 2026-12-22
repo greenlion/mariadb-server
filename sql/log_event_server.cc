@@ -6462,6 +6462,14 @@ Annotate_rows_log_event::do_shall_skip(rpl_group_info *rgi)
 	Table_map_log_event member functions and support functions
 **************************************************************************/
 
+#ifdef HAVE_REPLICATION
+table_def *Table_map_log_event::create_table_def()
+{
+  return new table_def(m_coltype, m_colcnt, m_field_metadata,
+                       m_field_metadata_size, m_null_bits, m_flags, 0, 0);
+}
+#endif
+
 /**
   Save the field metadata based on the real_type of the field.
   The metadata saved depends on the type of the field. Some fields

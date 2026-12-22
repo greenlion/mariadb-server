@@ -1,0 +1,14 @@
+#
+# The MVIEW_REFRESH plugin loads without the binary log and says why it
+# does nothing
+#
+call mtr.add_suppression("MVIEW_REFRESH");
+SELECT @@global.log_bin;
+@@global.log_bin
+0
+SELECT PLUGIN_NAME, PLUGIN_STATUS FROM information_schema.plugins WHERE PLUGIN_NAME = 'MVIEW_REFRESH';
+PLUGIN_NAME	PLUGIN_STATUS
+MVIEW_REFRESH	ACTIVE
+SELECT VARIABLE_VALUE FROM information_schema.global_status WHERE VARIABLE_NAME = 'Mview_refresh_state';
+VARIABLE_VALUE
+disabled: the binary log is not enabled (--log-bin)

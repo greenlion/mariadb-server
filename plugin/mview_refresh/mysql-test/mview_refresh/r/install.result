@@ -1,0 +1,44 @@
+#
+# INSTALL PLUGIN and UNINSTALL PLUGIN in a running server
+#
+call mtr.add_suppression("MVIEW_REFRESH");
+UNINSTALL PLUGIN IF EXISTS MVIEW_REFRESH;
+SELECT COUNT(*) AS daemon_loaded FROM information_schema.plugins WHERE PLUGIN_NAME = 'MVIEW_REFRESH';
+daemon_loaded
+0
+CREATE TABLE t (id INT PRIMARY KEY, g INT, x INT) ENGINE=InnoDB;
+INSERT INTO t VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30);
+CREATE MATERIALIZED VIEW mv_j ENGINE=InnoDB AS SELECT t.id, t.g, t.x FROM t;
+Warnings:
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the plugin MVIEW_REFRESH is not running
+CREATE MATERIALIZED VIEW mv_a ENGINE=InnoDB AS SELECT g, COUNT(*) AS n, SUM(x) AS s FROM t GROUP BY g;
+Warnings:
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the plugin MVIEW_REFRESH is not running
+# not maintained without the daemon
+INSERT INTO t VALUES (4, 2, 40);
+SELECT COUNT(*) FROM mv_j;
+COUNT(*)
+3
+INSTALL PLUGIN MVIEW_REFRESH SONAME 'MVIEW_REFRESH_SO';
+# a new connection works
+connect  con1, localhost, root,,;
+SELECT PLUGIN_STATUS FROM information_schema.plugins WHERE PLUGIN_NAME = 'MVIEW_REFRESH';
+PLUGIN_STATUS
+ACTIVE
+disconnect con1;
+connection default;
+# the daemon adopts the views and maintains them
+INSERT INTO t VALUES (5, 3, 50);
+UPDATE t SET x = x + 1 WHERE id = 1;
+DELETE FROM t WHERE id = 2;
+mv_j: 4 rows, 0 missing, 0 extra
+mv_a: 3 rows, 0 missing, 0 extra
+UNINSTALL PLUGIN MVIEW_REFRESH;
+# and again, after it was removed
+INSTALL PLUGIN MVIEW_REFRESH SONAME 'MVIEW_REFRESH_SO';
+INSERT INTO t VALUES (6, 3, 60);
+mv_j: 5 rows, 0 missing, 0 extra
+mv_a: 3 rows, 0 missing, 0 extra
+UNINSTALL PLUGIN MVIEW_REFRESH;
+DROP MATERIALIZED VIEW mv_j, mv_a;
+DROP TABLE t;

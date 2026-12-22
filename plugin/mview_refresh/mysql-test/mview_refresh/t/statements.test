@@ -1,0 +1,127 @@
+--source include/have_sequence.inc
+--source include/have_innodb.inc
+--source include/have_binlog_format_row.inc
+call mtr.add_suppression("MVIEW_REFRESH");
+
+--echo #
+--echo # Statements: CREATE ... SELECT, LOAD DATA, multi-table changes, big
+--echo # transactions, savepoints, tables without transactions, purge
+--echo #
+CREATE TABLE s (id INT PRIMARY KEY, g INT, v INT) ENGINE=InnoDB;
+CREATE TABLE m (id INT PRIMARY KEY, g INT, v INT) ENGINE=MyISAM;
+INSERT INTO s SELECT seq, seq MOD 5, seq FROM seq_1_to_50;
+INSERT INTO m SELECT seq, seq MOD 5, seq FROM seq_1_to_50;
+--let $sel_v= SELECT s.id, s.v, m.v AS mv FROM s LEFT JOIN m ON m.id = s.id
+--let $sel_a= SELECT s.g, COUNT(*) AS n, SUM(m.v) AS sm FROM s JOIN m ON m.id = s.id GROUP BY s.g
+eval CREATE MATERIALIZED VIEW v ENGINE=InnoDB AS $sel_v;
+eval CREATE MATERIALIZED VIEW a ENGINE=InnoDB AS $sel_a;
+UPDATE s JOIN m ON s.id = m.id SET s.v = s.v + 1, m.v = m.v * 2 WHERE s.id < 10;
+DELETE s, m FROM s JOIN m ON s.id = m.id WHERE s.id BETWEEN 20 AND 25;
+REPLACE INTO s VALUES (1, 1, 77), (99, 1, 78);
+INSERT INTO m VALUES (99, 3, 3) ON DUPLICATE KEY UPDATE v = 0;
+INSERT INTO m VALUES (99, 3, 3) ON DUPLICATE KEY UPDATE v = 1000;
+--let $mview= v
+--let $mview_select= $sel_v
+--source ../include/check.inc
+--let $mview= a
+--let $mview_select= $sel_a
+--source ../include/check.inc
+--echo # a rollback to a savepoint, and a table without transactions in a rollback
+BEGIN;
+INSERT INTO s VALUES (200, 1, 1);
+SAVEPOINT x;
+INSERT INTO s VALUES (201, 1, 1);
+INSERT INTO m VALUES (200, 1, 5);
+ROLLBACK TO x;
+INSERT INTO s VALUES (202, 1, 1);
+COMMIT;
+BEGIN;
+INSERT INTO s VALUES (203, 1, 1);
+INSERT INTO m VALUES (203, 1, 5);
+ROLLBACK;
+--let $mview= v
+--let $mview_select= $sel_v
+--source ../include/check.inc
+--let $mview= a
+--let $mview_select= $sel_a
+--source ../include/check.inc
+--echo # a base table that is replaced by CREATE ... SELECT
+CREATE OR REPLACE TABLE m (PRIMARY KEY (id)) ENGINE=InnoDB SELECT id, g, v + 1 AS v FROM s;
+--let $mview= v
+--let $mview_select= $sel_v
+--source ../include/check.inc
+--let $mview= a
+--let $mview_select= $sel_a
+--source ../include/check.inc
+--echo # a transaction that is too large for the memory of the daemon
+SET GLOBAL mview_refresh_transaction_memory= 1048576;
+INSERT INTO s SELECT seq, seq MOD 5, seq FROM seq_1000_to_16000;
+--let $mview= v
+--let $mview_select= $sel_v
+--source ../include/check.inc
+--let $mview= a
+--let $mview_select= $sel_a
+--source ../include/check.inc
+SET GLOBAL mview_refresh_transaction_memory= DEFAULT;
+UPDATE s SET v = v + 1 WHERE id < 100;
+DELETE FROM s WHERE id > 1000;
+--let $mview= v
+--let $mview_select= $sel_v
+--source ../include/check.inc
+--let $mview= a
+--let $mview_select= $sel_a
+--source ../include/check.inc
+--echo # changes that a session hides from the binary log are not seen
+SET sql_log_bin= 0;
+UPDATE s SET v = 0 WHERE id = 2;
+SET sql_log_bin= 1;
+--source ../include/wait.inc
+SELECT v FROM v WHERE id = 2;
+REFRESH MATERIALIZED VIEW v;
+SELECT v FROM v WHERE id = 2;
+--echo # files that the daemon has read can be purged
+FLUSH BINARY LOGS;
+INSERT INTO s VALUES (300, 1, 1);
+--let $mview= v
+--let $mview_select= $sel_v
+--source ../include/check.inc
+--let $mview= a
+--let $mview_select= $sel_a
+--source ../include/check.inc
+--let $file= query_get_value(SHOW MASTER STATUS, File, 1)
+--disable_query_log
+SET @old_slaves= @@global.slave_connections_needed_for_purge;
+SET GLOBAL slave_connections_needed_for_purge= 0;
+eval PURGE BINARY LOGS TO '$file';
+SET GLOBAL slave_connections_needed_for_purge= @old_slaves;
+--enable_query_log
+--let $first= query_get_value(SHOW BINARY LOGS, Log_name, 1)
+if ($first != $file)
+{
+  --die The binary log was not purged
+}
+INSERT INTO s VALUES (301, 1, 1);
+--let $mview= v
+--let $mview_select= $sel_v
+--source ../include/check.inc
+--let $mview= a
+--let $mview_select= $sel_a
+--source ../include/check.inc
+--echo # files that the daemon has not read are purged while it is stopped
+SET GLOBAL mview_refresh_enabled= OFF;
+--let $mview_state= paused
+--source ../include/state.inc
+INSERT INTO s VALUES (302, 1, 1);
+FLUSH BINARY LOGS;
+FLUSH BINARY LOGS;
+RESET MASTER;
+INSERT INTO s VALUES (303, 1, 1);
+SET GLOBAL mview_refresh_enabled= ON;
+--let $mview= v
+--let $mview_select= $sel_v
+--source ../include/check.inc
+--let $mview= a
+--let $mview_select= $sel_a
+--source ../include/check.inc
+DROP MATERIALIZED VIEW v, a;
+DROP TABLE s, m;

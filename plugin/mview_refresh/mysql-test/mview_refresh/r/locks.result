@@ -1,0 +1,84 @@
+call mtr.add_suppression("MVIEW_REFRESH");
+#
+# KILL of the daemon, locks that other sessions hold, views in many schemas
+#
+CREATE TABLE t (id INT PRIMARY KEY, g INT, v INT) ENGINE=InnoDB;
+INSERT INTO t VALUES (1, 1, 1), (2, 1, 2), (3, 2, 3);
+CREATE MATERIALIZED VIEW v ENGINE=InnoDB AS SELECT id, g, v FROM t;
+CREATE MATERIALIZED VIEW a ENGINE=InnoDB AS SELECT g, COUNT(*) AS n, SUM(v) AS s, MAX(v) AS m FROM t GROUP BY g;
+v: 3 rows, 0 missing, 0 extra
+a: 2 rows, 0 missing, 0 extra
+# threads of the server cannot be killed
+KILL ID;
+ERROR HY000: Unknown thread id: ID
+INSERT INTO t VALUES (4, 2, 4);
+v: 4 rows, 0 missing, 0 extra
+a: 2 rows, 0 missing, 0 extra
+# a session that writes the base table holds back the aggregate view only
+connect  w,localhost,root;
+BEGIN;
+UPDATE t SET v = v + 100 WHERE id = 1;
+connection default;
+INSERT INTO t VALUES (5, 3, 5);
+# writers do not wait for the daemon
+UPDATE t SET v = v + 1 WHERE id = 5;
+connection w;
+COMMIT;
+connection default;
+v: 5 rows, 0 missing, 0 extra
+a: 3 rows, 0 missing, 0 extra
+# a deadlock of a refresh with a transaction: the daemon gives way
+CREATE TABLE t2 (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO t2 VALUES (1, 1), (2, 2);
+CREATE MATERIALIZED VIEW j ENGINE=InnoDB AS SELECT t.id, t.v, t2.v AS v2 FROM t JOIN t2 ON t2.id = t.id;
+j: 2 rows, 0 missing, 0 extra
+connection w;
+BEGIN;
+INSERT INTO t2 VALUES (3, 3);
+connection default;
+ALTER TABLE t ADD COLUMN x INT;
+connection w;
+INSERT INTO t (id, g, v) VALUES (100, 1, 1);
+UPDATE t2 SET v = 5 WHERE id = 1;
+COMMIT;
+connection default;
+j: 3 rows, 0 missing, 0 extra
+ALTER TABLE t DROP COLUMN x;
+DROP MATERIALIZED VIEW j;
+DROP TABLE t2;
+# LOCK TABLES ... READ of the views
+connection w;
+LOCK TABLES v READ, a READ;
+connection default;
+INSERT INTO t VALUES (6, 3, 6);
+connection w;
+UNLOCK TABLES;
+connection default;
+v: 7 rows, 0 missing, 0 extra
+a: 3 rows, 0 missing, 0 extra
+# FLUSH TABLES WITH READ LOCK, read_only
+FLUSH TABLES WITH READ LOCK;
+UNLOCK TABLES;
+SET GLOBAL read_only= 1;
+INSERT INTO t VALUES (7, 3, 7);
+v: 8 rows, 0 missing, 0 extra
+a: 3 rows, 0 missing, 0 extra
+SET GLOBAL read_only= 0;
+# renamed and dropped with its schema
+CREATE DATABASE d1;
+CREATE TABLE d1.t LIKE t;
+CREATE MATERIALIZED VIEW d1.v ENGINE=InnoDB AS SELECT id FROM d1.t;
+INSERT INTO d1.t VALUES (1, 1, 1);
+DROP DATABASE d1;
+INSERT INTO t VALUES (8, 3, 8);
+v: 9 rows, 0 missing, 0 extra
+a: 3 rows, 0 missing, 0 extra
+SHOW GLOBAL STATUS LIKE 'Mview_refresh_stale_views';
+Variable_name	Value
+Mview_refresh_stale_views	0
+SHOW GLOBAL STATUS LIKE 'Mview_refresh_maintained_views';
+Variable_name	Value
+Mview_refresh_maintained_views	2
+disconnect w;
+DROP MATERIALIZED VIEW v, a;
+DROP TABLE t;

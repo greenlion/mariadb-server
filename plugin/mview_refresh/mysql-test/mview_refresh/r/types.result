@@ -1,0 +1,72 @@
+call mtr.add_suppression("MVIEW_REFRESH");
+#
+# Every type: as a column of the row key and as a value
+#
+SET NAMES utf8mb4;
+SET sql_mode= '';
+CREATE TABLE t (
+id INT PRIMARY KEY,
+ti TINYINT, tu TINYINT UNSIGNED, si SMALLINT, su SMALLINT UNSIGNED,
+mi MEDIUMINT, mu MEDIUMINT UNSIGNED, i INT, iu INT UNSIGNED,
+bi BIGINT, bu BIGINT UNSIGNED, zf INT(8) ZEROFILL,
+f FLOAT, d DOUBLE, de DECIMAL(30,10), du DECIMAL(65,0) UNSIGNED, dz DECIMAL(8,3) ZEROFILL,
+b1 BIT(1), b17 BIT(17), b64 BIT(64),
+y YEAR, da DATE, t0 TIME, t6 TIME(6), dt0 DATETIME, dt3 DATETIME(3), dt6 DATETIME(6),
+ts0 TIMESTAMP NULL, ts6 TIMESTAMP(6) NULL,
+c CHAR(10) CHARACTER SET utf8mb4, cl CHAR(10) CHARACTER SET latin1, cb BINARY(6),
+vu VARCHAR(300) CHARACTER SET utf8mb4, vl VARCHAR(100) CHARACTER SET latin1 COLLATE latin1_bin,
+v2 VARCHAR(100) CHARACTER SET ucs2, vb VARBINARY(300),
+tt TINYTEXT, tx TEXT, mt MEDIUMTEXT, lb LONGBLOB,
+e ENUM('x','y','z'), s SET('p','q','r','s','t','u','v','w','a'), 
+js JSON, uu UUID, i4 INET4, i6 INET6, g GEOMETRY,
+gv INT AS (i + 1) VIRTUAL, gs INT AS (i + 2) STORED
+) ENGINE=InnoDB;
+CREATE TABLE k (a BIGINT UNSIGNED, b VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci,
+u UUID, i6 INET6, d DECIMAL(20,5), dt DATETIME(6), bt BIT(20), e ENUM('x','y',''), y YEAR, tm TIME(3), bi VARBINARY(10)) ENGINE=InnoDB;
+CREATE MATERIALIZED VIEW vt ENGINE=InnoDB AS SELECT * FROM t;
+CREATE MATERIALIZED VIEW vk ENGINE=InnoDB AS SELECT * FROM k;
+CREATE MATERIALIZED VIEW va ENGINE=InnoDB AS SELECT u, i6, e, y, COUNT(*) AS n, SUM(d) AS sd, MAX(dt) AS m, MIN(tm) AS mt, SUM(a) AS sa FROM k GROUP BY u, i6, e, y;
+INSERT INTO t (id) VALUES (1);
+INSERT INTO t VALUES (2, -128, 255, -32768, 65535, -8388608, 16777215, -2147483648, 4294967295,
+-9223372036854775808, 18446744073709551615, 42, -1.5e-30, 1.7976931348623157e308,
+-12345678901234567890.0123456789, 99999999999999999999999999999999999999999999999999999999999999999, 1.5,
+b'1', b'10000000000000001', b'1111111111111111111111111111111111111111111111111111111111111111',
+1901, '1000-01-01', '-838:59:59', '-00:00:00.000001', '9999-12-31 23:59:59', '2024-02-29 01:02:03.004', '0000-00-00 00:00:00',
+'2001-09-09 01:46:40', '2038-01-19 03:14:07.999999',
+'ä€😀 ', 'é''\\', x'000102', CONCAT(REPEAT('€', 299), '\\'), '\'";\n\0\Z%_', 'ucs2 ä', x'00FF275C0A',
+  'tiny', REPEAT('text ä', 3000), REPEAT('m', 70000), CONCAT(x'0027005C', REPEAT(x'00', 1000)),
+  'z', 'p,w,a', '{"a": [1, "ä", null]}', '123e4567-e89b-12d3-a456-426614174000', '255.0.10.1', '2001:db8::ff00:42:8329', ST_GeomFromText('LINESTRING(0 0, 1.5 -2)'), DEFAULT, DEFAULT),
+ (3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -0.0, 0, 0, 0, b'0', b'0', b'0', 0, '0000-00-00', 0, 0, '2024-00-00', 0, 0, 0, 0,
+  '', '', '', '', '', '', '', '', '', '', '', 'nope', '', '0', '00000000-0000-0000-0000-000000000000', '0.0.0.0', '::', NULL, DEFAULT, DEFAULT);
+INSERT INTO k VALUES (18446744073709551615, 'Ab', '123e4567-e89b-12d3-a456-426614174000', '::1', -1.00001, '2024-01-01 00:00:00.000001', b'11110000111100001111', 'x', 2024, '-10:00:00.5', x'00'),
+(18446744073709551615, 'aB', '123e4567-e89b-12d3-a456-426614174000', '::1', -1.00001, '2024-01-01 00:00:00.000001', b'11110000111100001111', 'x', 2024, '-10:00:00.5', x'00'),
+(0, '', UUID_v4(), '::ffff:1.2.3.4', 0, '0000-00-00', 0, 'bad', 0, 0, ''),
+(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL), (NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+vt: 3 rows, 0 missing, 0 extra
+vk: 5 rows, 0 missing, 0 extra
+va: 3 rows, 0 missing, 0 extra
+# changes of every row
+UPDATE t SET f = f / 3, d = d / 3, vu = CONCAT('x', vu), e = 'y', b64 = 5, t6 = '12:13:14.151617', ts6 = '1970-01-01 12:00:01', i = 1000;
+UPDATE k SET b = 'AB' WHERE b = 'ab' LIMIT 1;
+vt: 3 rows, 0 missing, 0 extra
+vk: 5 rows, 0 missing, 0 extra
+va: 3 rows, 0 missing, 0 extra
+UPDATE k SET a = 5, tm = '01:02:03.004' WHERE a IS NULL LIMIT 1;
+UPDATE k SET u = NULL WHERE e = 'x' LIMIT 1;
+vt: 3 rows, 0 missing, 0 extra
+vk: 5 rows, 0 missing, 0 extra
+va: 4 rows, 0 missing, 0 extra
+DELETE FROM k WHERE bt > 0 LIMIT 1;
+DELETE FROM t WHERE id = 2;
+vt: 2 rows, 0 missing, 0 extra
+vk: 4 rows, 0 missing, 0 extra
+va: 3 rows, 0 missing, 0 extra
+# nothing was refreshed: every change was applied by rows
+SHOW GLOBAL STATUS LIKE 'Mview_refresh_apply_errors';
+Variable_name	Value
+Mview_refresh_apply_errors	0
+SHOW GLOBAL STATUS LIKE 'Mview_refresh_stale_views';
+Variable_name	Value
+Mview_refresh_stale_views	0
+DROP MATERIALIZED VIEW vt, vk, va;
+DROP TABLE t, k;

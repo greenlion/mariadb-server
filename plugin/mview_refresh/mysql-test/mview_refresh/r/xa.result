@@ -1,0 +1,49 @@
+call mtr.add_suppression("MVIEW_REFRESH");
+call mtr.add_suppression("Found [0-9]+ prepared XA transactions");
+#
+# XA transactions: prepared, a restart, then commit or rollback
+#
+CREATE TABLE t (id INT PRIMARY KEY, g INT, v INT) ENGINE=InnoDB;
+INSERT INTO t VALUES (1, 1, 1), (2, 1, 2);
+CREATE MATERIALIZED VIEW v ENGINE=InnoDB AS SELECT id, g, v FROM t;
+CREATE MATERIALIZED VIEW a ENGINE=InnoDB AS SELECT g, COUNT(*) AS n, SUM(v) AS s FROM t GROUP BY g;
+connect  c1,localhost,root;
+XA START 'one';
+INSERT INTO t VALUES (3, 2, 3);
+XA END 'one';
+XA PREPARE 'one';
+connect  c2,localhost,root;
+XA START 'two', 'b', 7;
+INSERT INTO t VALUES (4, 2, 4);
+XA END 'two', 'b', 7;
+XA PREPARE 'two', 'b', 7;
+connection default;
+INSERT INTO t VALUES (5, 3, 5);
+SELECT * FROM v ORDER BY id;
+id	g	v
+1	1	1
+2	1	2
+5	3	5
+disconnect c1;
+disconnect c2;
+# restart
+INSERT INTO t VALUES (6, 3, 6);
+SELECT * FROM v ORDER BY id;
+id	g	v
+1	1	1
+2	1	2
+5	3	5
+6	3	6
+XA COMMIT 'one';
+XA ROLLBACK 'two', 'b', 7;
+v: 5 rows, 0 missing, 0 extra
+a: 3 rows, 0 missing, 0 extra
+SELECT * FROM v ORDER BY id;
+id	g	v
+1	1	1
+2	1	2
+3	2	3
+5	3	5
+6	3	6
+DROP MATERIALIZED VIEW v, a;
+DROP TABLE t;

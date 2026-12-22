@@ -12,7 +12,7 @@ FROM c LEFT JOIN o ON o.c_id = c.id WHERE c.region IS NULL OR c.region <> 'east'
 CREATE MATERIALIZED VIEW mv_agg (region, orders, total) ENGINE=InnoDB AS
 SELECT c.region, COUNT(*), SUM(o.amount) FROM c JOIN o ON o.c_id = c.id GROUP BY c.region;
 Warnings:
-Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views automatically yet; use REFRESH MATERIALIZED VIEW
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the binary log is not enabled (--log-bin)
 CREATE MATERIALIZED VIEW mv_aria ENGINE=Aria REFRESH MANUAL AS SELECT id, amount FROM o;
 # the statement, with the engine and the refresh mode
 SHOW CREATE MATERIALIZED VIEW mv_join;
@@ -27,7 +27,7 @@ mv_aria	CREATE MATERIALIZED VIEW `mv_aria` (`id`, `amount`) ENGINE=Aria REFRESH 
 # the refresh mode follows ALTER
 ALTER MATERIALIZED VIEW mv_join REFRESH SYNCHRONOUS;
 Warnings:
-Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views automatically yet; use REFRESH MATERIALIZED VIEW
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the binary log is not enabled (--log-bin)
 SHOW CREATE MATERIALIZED VIEW mv_join;
 Materialized View	Create Materialized View
 mv_join	CREATE MATERIALIZED VIEW `mv_join` (`cid`, `name`, `oid`, `amount`) ENGINE=InnoDB REFRESH SYNCHRONOUS AS select `test`.`c`.`id` AS `cid`,`test`.`c`.`name` AS `name`,`test`.`o`.`id` AS `oid`,`test`.`o`.`amount` AS `amount` from (`test`.`c` left join `test`.`o` on(`test`.`o`.`c_id` = `test`.`c`.`id`)) where `test`.`c`.`region` is null or `test`.`c`.`region` <> 'east'
@@ -55,7 +55,7 @@ north	2	265
 south	1	99
 DROP MATERIALIZED VIEW mv_agg;
 Warnings:
-Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views automatically yet; use REFRESH MATERIALIZED VIEW
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the binary log is not enabled (--log-bin)
 SELECT * FROM mv_agg ORDER BY region;
 region	orders	total
 north	2	265

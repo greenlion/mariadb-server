@@ -1,0 +1,26 @@
+call mtr.add_suppression("MVIEW_REFRESH");
+#
+# An encrypted binary log
+#
+CREATE TABLE t (id INT PRIMARY KEY, g INT, v VARCHAR(100)) ENGINE=InnoDB;
+SELECT @@global.encrypt_binlog;
+@@global.encrypt_binlog
+1
+CREATE MATERIALIZED VIEW v ENGINE=InnoDB AS SELECT id, g, v FROM t;
+CREATE MATERIALIZED VIEW a ENGINE=InnoDB AS SELECT g, COUNT(*) AS n, MAX(v) AS m FROM t GROUP BY g;
+INSERT INTO t SELECT seq, seq MOD 3, CONCAT('secret', seq) FROM seq_1_to_100;
+v: 100 rows, 0 missing, 0 extra
+a: 3 rows, 0 missing, 0 extra
+FLUSH BINARY LOGS;
+UPDATE t SET g = 7 WHERE id < 20;
+v: 100 rows, 0 missing, 0 extra
+a: 4 rows, 0 missing, 0 extra
+# restart
+DELETE FROM t WHERE id > 90;
+v: 90 rows, 0 missing, 0 extra
+a: 4 rows, 0 missing, 0 extra
+SHOW GLOBAL STATUS LIKE 'Mview_refresh_full_refreshes';
+Variable_name	Value
+Mview_refresh_full_refreshes	0
+DROP MATERIALIZED VIEW v, a;
+DROP TABLE t;

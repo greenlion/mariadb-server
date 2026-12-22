@@ -41,6 +41,7 @@
 #include "sql_acl.h"
 #include "debug_sync.h"
 #include "discover.h"
+#include "slave.h"
 #include "log.h"
 #include "rpl_rli.h"
 #include "table_cache.h"
@@ -49,6 +50,8 @@
 #include "unireg.h"
 #include <algorithm>
 #include <functional>
+#include <mutex>
+#include <set>
 
 /** Prefix of every internal column / index name */
 #define MVIEW_INTERNAL_PREFIX "mv$"
@@ -56,6 +59,19 @@
 #define MVIEW_STATE_SUFFIX "$mv_state"
 
 std::atomic<uint64_t> mview_registry_version{1};
+std::atomic<bool> mview_maintainer_running{false};
+
+/**
+  The names of the materialized views, for mview_load_all(). It scans the
+  data directory once; after that CREATE adds the new names. A name whose
+  table is gone is removed when the views are loaded.
+*/
+static struct
+{
+  std::mutex mutex;
+  bool scanned= false;
+  std::set<Mview_table_name> names;
+} mview_names;
 
 namespace {
 
@@ -519,7 +535,7 @@ public:
     add(MDL_key::TABLE, db, name, MDL_SHARED_READ_ONLY);
   }
 
-  /** Acquire what was added, all at once */
+  /** Acquire what was added, in one order for all statements */
   bool lock()
   {
     const double timeout= (double) m_thd->variables.lock_wait_timeout;
@@ -535,15 +551,19 @@ public:
       m_tickets.push_back(backup.ticket);
       m_ddl= false;
     }
-    MDL_request_list list;
+    /*
+      In the order of MDL_context::acquire_locks(), which would leave the
+      explicit locks it has when it fails.
+    */
+    std::sort(m_requests.begin(), m_requests.end(),
+              [](const MDL_request *a, const MDL_request *b)
+              { return a->key.cmp(&b->key) < 0; });
     for (MDL_request *r : m_requests)
-      list.push_front(r);
-    if (list.is_empty())
-      return false;
-    if (m_thd->mdl_context.acquire_locks(&list, timeout))
-      return true;
-    for (MDL_request *r : m_requests)
+    {
+      if (m_thd->mdl_context.acquire_lock(r, timeout))
+        return true;
       m_tickets.push_back(r->ticket);
+    }
     m_requests.clear();
     return false;
   }
@@ -622,7 +642,7 @@ public:
     thd->variables.collation_connection= &my_charset_utf8mb4_general_ci;
     thd->update_charset();
     thd->variables.select_limit= HA_POS_ERROR;
-    thd->variables.time_zone= my_tz_UTC;
+    thd->variables.time_zone= my_tz_OFFSET0;
     /* They are not statements of the stored procedure that we may be in */
     thd->spcont= NULL;
 #ifdef HAVE_REPLICATION
@@ -684,9 +704,13 @@ public:
       return false;
     if (report && !m_thd->is_error())
     {
-      const uint code= connection.get_last_errno();
-      my_message(code ? code : ER_UNKNOWN_ERROR, connection.get_last_error(),
-                 MYF(0));
+      if (connection.is_error())
+        my_message(connection.get_last_errno(), connection.get_last_error(),
+                   MYF(0));
+      else if (m_thd->killed)
+        m_thd->send_kill_message();
+      else
+        my_error(ER_UNKNOWN_ERROR, MYF(0));
     }
     return true;
   }
@@ -1847,13 +1871,31 @@ bool finish(THD *thd)
   return false;
 }
 
-/** Nothing maintains the views yet: don't let SYNCHRONOUS pass silently */
+/**
+  Refuse a view that this server could never maintain. A replica accepts it:
+  how the binary log of the primary is stored does not matter to it.
+*/
+bool check_refresh_mode(THD *thd, Mview_refresh_mode mode)
+{
+  if (mode != Mview_refresh_mode::SYNCHRONOUS || !opt_binlog_engine_hton ||
+      thd->slave_thread)
+    return false;
+  my_error(ER_MVIEW_BINLOG_IN_ENGINE, MYF(0));
+  return true;
+}
+
+/** Don't let SYNCHRONOUS pass silently if nothing maintains the view */
 void warn_not_maintained(THD *thd, Mview_refresh_mode mode)
 {
-  if (mode == Mview_refresh_mode::SYNCHRONOUS)
-    push_warning(thd, Sql_condition::WARN_LEVEL_WARN,
-                 ER_MVIEW_NOT_MAINTAINED,
-                 ER_THD(thd, ER_MVIEW_NOT_MAINTAINED));
+  if (mode != Mview_refresh_mode::SYNCHRONOUS)
+    return;
+  const char *problem= mview_binlog_problem();
+  if (!problem && !mview_maintainer_running)
+    problem= "the plugin MVIEW_REFRESH is not running";
+  if (problem)
+    push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
+                        ER_MVIEW_NOT_MAINTAINED,
+                        ER_THD(thd, ER_MVIEW_NOT_MAINTAINED), problem);
 }
 
 /** Drop the tables of a CREATE that failed; its error is kept */
@@ -1879,7 +1921,8 @@ bool create_mview(THD *thd, TABLE_LIST *view, const LEX_CSTRING &engine,
   const char *db= view->db.str, *name= view->table_name.str;
   DBUG_ENTER("create_mview");
 
-  if (check_statement(thd) || check_parsed_query(lex))
+  if (check_statement(thd) || check_refresh_mode(thd, mode) ||
+      check_parsed_query(lex))
     DBUG_RETURN(true);
   if (error_if_mysql50_prefix(name, ER_WRONG_TABLE_NAME))
     DBUG_RETURN(true);
@@ -2003,8 +2046,168 @@ bool create_mview(THD *thd, TABLE_LIST *view, const LEX_CSTRING &engine,
     drop_after_error(thd, def);
     DBUG_RETURN(true);
   }
+  {
+    std::lock_guard<std::mutex> guard(mview_names.mutex);
+    mview_names.names.emplace(def.db, def.name);
+  }
   warn_not_maintained(thd, mode);
   DBUG_RETURN(finish(thd));
+}
+
+/* ------------------------------------------------------------------ */
+/* Loading the views for their maintenance                             */
+/* ------------------------------------------------------------------ */
+
+/** Add the views of the data directory to mview_names */
+void scan_data_directory(THD *thd)
+{
+  MY_DIR *databases= my_dir(mysql_data_home, MYF(MY_WANT_STAT | MY_DONT_SORT));
+  if (!databases)
+    return;
+  for (size_t i= 0; i < databases->number_of_files; i++)
+  {
+    const FILEINFO *dir= databases->dir_entry + i;
+    if (dir->name[0] == '.' || !MY_S_ISDIR(dir->mystat->st_mode) ||
+        is_in_ignore_db_dirs_list(dir->name))
+      continue;
+    char path[FN_REFLEN + 1], db[SAFE_NAME_LEN + 1], name[SAFE_NAME_LEN + 1];
+    strxnmov(path, sizeof(path) - 1, mysql_data_home, "/", dir->name, NullS);
+    const size_t db_length= filename_to_tablename(dir->name, db, sizeof(db));
+    MY_DIR *files= my_dir(path, MYF(MY_DONT_SORT));
+    if (!files)
+      continue;
+    for (size_t f= 0; f < files->number_of_files; f++)
+    {
+      char file[FN_REFLEN + 1];
+      strmake(file, files->dir_entry[f].name, sizeof(file) - 1);
+      char *ext= strrchr(file, FN_EXTCHAR);
+      if (!ext || strcmp(ext, reg_ext) || is_prefix(file, tmp_file_prefix))
+        continue;
+      *ext= 0;
+      const size_t length= filename_to_tablename(file, name, sizeof(name));
+      if (mview_table_kind(thd, {db, db_length}, {name, length}) ==
+          MVIEW_VIEW_TABLE)
+        mview_names.names.emplace(db, name);
+    }
+    my_dirend(files);
+  }
+  my_dirend(databases);
+}
+
+/** Does an error that kept a table from being opened go away by itself */
+bool try_again(THD *thd)
+{
+  switch (thd->get_stmt_da()->sql_errno()) {
+  case ER_LOCK_WAIT_TIMEOUT:
+  case ER_LOCK_DEADLOCK:
+  case ER_QUERY_INTERRUPTED:
+  case ER_CONNECTION_KILLED:
+  case ER_SERVER_SHUTDOWN:
+  case ER_STATEMENT_TIMEOUT:
+    return true;
+  default:
+    return thd->killed != NOT_KILLED;
+  }
+}
+
+/**
+  Describe a table and, as far as they matter, the tables whose changes
+  cascade to it.
+
+  @param[out] problem  why the table cannot be used
+  @retval true  error: try again
+*/
+bool describe_table(THD *thd, const Mview_table_name &name,
+                    Mview_base_tables *tables, std::string *problem)
+{
+  if (tables->find(name) != tables->end())
+    return false;
+  const LEX_CSTRING db= to_lex(name.first), table_name= to_lex(name.second);
+  TABLE_LIST tl;
+  tl.init_one_table(&db, &table_name, NULL, TL_READ);
+  TABLE *table= open_n_lock_single_table(thd, &tl, TL_READ,
+                                         MYSQL_OPEN_IGNORE_FLUSH);
+  if (!table)
+  {
+    const bool res= thd->is_error() && try_again(thd);
+    if (!res)
+    {
+      *problem= thd->is_error() ? thd->get_stmt_da()->message() :
+                                  "a base table cannot be opened";
+      thd->clear_error();
+    }
+    close_thread_tables(thd);
+    return res;
+  }
+
+  Mview_base_table base;
+  base.engine= to_std(*hton_name(table->file->partition_ht()));
+  base.null_bits.resize((table->s->fields + 7) / 8);
+  for (uint i= 0; i < table->s->fields; i++)
+  {
+    const Field *field= table->field[i];
+    const Binlog_type_info info= field->binlog_type_info();
+    base.columns.push_back(to_std(field->field_name));
+    base.is_unsigned.push_back(field->is_unsigned());
+    base.collations.push_back((info.m_cs ? info.m_cs : field->charset())->
+                              number);
+    /* As Table_map_log_event::save_field_metadata() */
+    base.binlog_types.push_back(info.m_type_code);
+    if (info.m_metadata_size >= 1)
+      base.binlog_metadata.push_back((uchar) (info.m_metadata & 0xff));
+    if (info.m_metadata_size == 2)
+      base.binlog_metadata.push_back((uchar) (info.m_metadata >> 8));
+    if (field->maybe_null())
+      base.null_bits[i / 8]|= (uchar) (1 << (i % 8));
+  }
+  List<FOREIGN_KEY_INFO> foreign_keys;
+  table->file->get_foreign_key_list(thd, &foreign_keys);
+  List_iterator_fast<FOREIGN_KEY_INFO> it(foreign_keys);
+  while (const FOREIGN_KEY_INFO *fk= it++)
+  {
+    Mview_cascade cascade;
+    cascade.on_update= fk->update_method >= FK_OPTION_CASCADE;
+    cascade.on_delete= fk->delete_method >= FK_OPTION_CASCADE;
+    if (!cascade.on_update && !cascade.on_delete)
+      continue;
+    cascade.parent= {to_std(*fk->referenced_db),
+                     to_std(*fk->referenced_table)};
+    List_iterator_fast<LEX_CSTRING>
+      columns(const_cast<FOREIGN_KEY_INFO*>(fk)->referenced_fields);
+    while (const LEX_CSTRING *column= columns++)
+      cascade.parent_columns.push_back(to_std(*column));
+    base.cascades.push_back(cascade);
+  }
+  trans_commit_stmt(thd);
+  close_thread_tables(thd);
+
+  const std::vector<Mview_cascade> cascades= base.cascades;
+  tables->emplace(name, std::move(base));
+  for (const Mview_cascade &cascade : cascades)
+  {
+    /* A parent that does not exist (foreign_key_checks=0) has no changes */
+    std::string ignored;
+    if (describe_table(thd, cascade.parent, tables, &ignored))
+      return true;
+  }
+  return false;
+}
+
+/** The positions of columns of a base table; true if one is gone */
+bool find_columns(const Mview_base_table &base, const String_vector &names,
+                  std::vector<unsigned> *ordinals)
+{
+  for (const std::string &name : names)
+  {
+    size_t i= 0;
+    const Lex_ident_column column(to_lex(name));
+    while (i < base.columns.size() && !column.streq(to_lex(base.columns[i])))
+      i++;
+    if (i == base.columns.size())
+      return true;
+    ordinals->push_back((unsigned) i);
+  }
+  return false;
 }
 
 } // namespace
@@ -2012,6 +2215,99 @@ bool create_mview(THD *thd, TABLE_LIST *view, const LEX_CSTRING &engine,
 /* ------------------------------------------------------------------ */
 /* The interface to the server                                         */
 /* ------------------------------------------------------------------ */
+
+void mview_registry_changed()
+{
+  mview_registry_version.fetch_add(1);
+}
+
+
+const char *mview_binlog_problem()
+{
+  if (opt_binlog_engine_hton)
+    return "the binary log is not in files (--binlog-storage-engine)";
+  if (!opt_bin_log || !mysql_bin_log.is_open())
+    return "the binary log is not enabled (--log-bin)";
+  if (global_system_variables.binlog_format != BINLOG_FORMAT_ROW)
+    return "the global binlog_format is not ROW";
+  return NULL;
+}
+
+
+bool mview_load_all(THD *thd, std::vector<Mview_def> *views,
+                    Mview_base_tables *tables)
+{
+  DBUG_ENTER("mview_load_all");
+  std::set<Mview_table_name> names;
+  {
+    std::lock_guard<std::mutex> guard(mview_names.mutex);
+    if (!mview_names.scanned)
+      scan_data_directory(thd);
+    mview_names.scanned= true;
+    names= mview_names.names;
+  }
+  for (const Mview_table_name &name : names)
+  {
+    /* CREATE and REFRESH have an exclusive lock: this waits for them */
+    MDL_request request;
+    MDL_REQUEST_INIT(&request, MDL_key::TABLE, name.first.c_str(),
+                     name.second.c_str(), MDL_SHARED_HIGH_PRIO,
+                     MDL_TRANSACTION);
+    if (thd->mdl_context.acquire_lock(&request,
+                                (double) thd->variables.lock_wait_timeout))
+      DBUG_RETURN(true);
+    const LEX_CSTRING db= to_lex(name.first), table_name= to_lex(name.second);
+    if (mview_table_kind(thd, db, table_name) != MVIEW_VIEW_TABLE)
+    {
+      std::lock_guard<std::mutex> guard(mview_names.mutex);
+      mview_names.names.erase(name);
+      continue;
+    }
+    TABLE_LIST tl;
+    tl.init_one_table(&db, &table_name, NULL, TL_READ);
+    Mview_def def;
+    if (load_definition(thd, &tl, &def))
+    {
+      if (try_again(thd))
+        DBUG_RETURN(true);
+      def= Mview_def();
+      def.db= name.first;
+      def.name= name.second;
+      def.refresh_mode= Mview_refresh_mode::SYNCHRONOUS;
+      def.problem= thd->get_stmt_da()->message();
+      thd->clear_error();
+      views->push_back(def);
+      continue;
+    }
+    def.transactional= is_transactional(def);
+    if (def.refresh_mode != Mview_refresh_mode::SYNCHRONOUS)
+    {
+      views->push_back(def);
+      continue;
+    }
+    for (Mview_table &mt : def.tables)
+    {
+      const Mview_table_name base_table_name(mt.db, mt.table);
+      if (describe_table(thd, base_table_name, tables, &def.problem))
+        DBUG_RETURN(true);
+      if (!def.problem.empty())
+        break;
+      const Mview_base_table &base= tables->at(base_table_name);
+      if (find_columns(base, mt.pk_columns, &mt.pk_ordinals) ||
+          find_columns(base, mt.ref_columns, &mt.ref_ordinals))
+      {
+        def.problem= "a column of " + mt.db + "." + mt.table +
+                     " does not exist any more";
+        break;
+      }
+      for (unsigned i : mt.pk_ordinals)
+        mt.key_nullable|= (base.null_bits[i / 8] >> (i % 8)) & 1;
+    }
+    views->push_back(def);
+  }
+  DBUG_RETURN(false);
+}
+
 
 bool mview_def_from_share(const TABLE_SHARE *share, Mview_def *def,
                           std::string *reason)
@@ -2252,7 +2548,7 @@ bool Sql_cmd_alter_mview::execute(THD *thd)
 
   Mview_locks locks(thd);
   locks.add_view(view->db.str, view->table_name.str);
-  if (locks.lock())
+  if (check_refresh_mode(thd, m_mode) || locks.lock())
     DBUG_RETURN(true);
   Mview_def def;
   if (load_definition(thd, view, &def))

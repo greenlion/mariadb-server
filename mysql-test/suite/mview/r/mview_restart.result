@@ -11,7 +11,7 @@ SELECT t1.id, t1.s, t2.w FROM t1 LEFT JOIN t2 ON t2.t1_id = t1.id;
 CREATE MATERIALIZED VIEW mj_w ENGINE=Aria REFRESH SYNCHRONOUS AS
 SELECT t1.id, t1.s, t2.w FROM t1 LEFT JOIN t2 ON t2.t1_id = t1.id;
 Warnings:
-Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views automatically yet; use REFRESH MATERIALIZED VIEW
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the global binlog_format is not ROW
 CREATE MATERIALIZED VIEW ma_i ENGINE=InnoDB REFRESH MANUAL AS
 SELECT g, COUNT(*) AS c, SUM(v) AS sv, AVG(v) AS av, MAX(s) AS ms
 FROM t1 GROUP BY g;
@@ -100,7 +100,7 @@ REFRESH MATERIALIZED VIEW ma_w;
 ALTER MATERIALIZED VIEW mj_w REFRESH MANUAL;
 ALTER MATERIALIZED VIEW ma_w REFRESH SYNCHRONOUS;
 Warnings:
-Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views automatically yet; use REFRESH MATERIALIZED VIEW
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the global binlog_format is not ROW
 SELECT * FROM mj_i ORDER BY id, w;
 id	s	w
 1	a	10

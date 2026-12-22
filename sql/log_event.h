@@ -4700,6 +4700,8 @@ public:
                          m_field_metadata_size, m_null_bits, m_flags, 0, 0);
   }
   int rewrite_db(const char* new_name, size_t new_name_len);
+#elif defined(HAVE_REPLICATION)
+  table_def *create_table_def();
 #endif
   ulonglong get_table_id() const        { return m_table_id; }
   const char *get_table_name() const { return m_tblnam; }

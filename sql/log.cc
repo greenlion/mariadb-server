@@ -9520,11 +9520,39 @@ end:
 }
 
 /**
+  Wait until the transactions that a reader of the binary log can see now are
+  committed in their storage engines, so that new read views have them.
+
+  binlog_end_pos is updated by the leader of a group commit under LOCK_log.
+  The leader locks LOCK_after_binlog_sync before it unlocks LOCK_log, and
+  LOCK_commit_ordered before it unlocks LOCK_after_binlog_sync; it calls the
+  commit_ordered() methods under the latter. So whoever gets the three locks
+  after each other comes after all of this.
+
+  This doesn't cover XA COMMIT of a prepared transaction, whose commit in the
+  engines comes after the group commit.
+*/
+
+void MYSQL_BIN_LOG::wait_for_engine_commits()
+{
+  mysql_mutex_lock(&LOCK_log);
+  mysql_mutex_unlock(&LOCK_log);
+  mysql_mutex_lock(&LOCK_after_binlog_sync);
+  mysql_mutex_unlock(&LOCK_after_binlog_sync);
+  mysql_mutex_lock(&LOCK_commit_ordered);
+  /* Without binlog_optimize_thread_scheduling the threads do it themselves */
+  while (group_commit_queue_busy)
+    mysql_cond_wait(&COND_queue_busy, &LOCK_commit_ordered);
+  mysql_mutex_unlock(&LOCK_commit_ordered);
+}
+
+
+/**
   Check weather the gtid binlog state can safely remove gtid
   domains passed as the argument. A safety condition is satisfied when
   there are no events from the being deleted domains in the currently existing
   binlog files. Upon successful check the supplied domains are removed
-  from @@gtid_binlog_state. The caller is supposed to rotate binlog so that
+  from int MYSQL_BIN_LOG::wait_for_update_binlog_end_pos(THD* thd,gtid_binlog_state. The caller is supposed to rotate binlog so that
   the active latest file won't have the deleted domains in its Gtid_list header.
 
   @param  domain_drop_lex  gtid domain id sequence from lex.
@@ -14745,7 +14773,7 @@ MYSQL_BIN_LOG::recover_gtid_index_abort(Gtid_index_writer *gi)
   MDEV-38147: A Galera mariabackup SST no longer ships the donor's binary log
   (the only thing it carried was a Gtid_list whose position was ahead of the
   snapshot, causing error 1950). Instead the joiner starts a fresh binary log,
-  so its Gtid_list / @@gtid_binlog_pos must be seeded from the recovered wsrep
+  so its Gtid_list / int MYSQL_BIN_LOG::wait_for_update_binlog_end_pos(THD* thd,gtid_binlog_pos must be seeded from the recovered wsrep
   position - otherwise the joiner would report an empty binlog position until
   it re-binlogs new transactions, which breaks its use as an async master.
 
@@ -14756,7 +14784,7 @@ MYSQL_BIN_LOG::recover_gtid_index_abort(Gtid_index_writer *gi)
 
   This seeding applies only with wsrep_gtid_mode=ON. In that mode cluster
   writes are re-tagged to wsrep_gtid_domain_id and binlogged with the cluster
-  seqno, so @@gtid_binlog_pos in that domain tracks the cluster seqno - which is
+  seqno, so int MYSQL_BIN_LOG::wait_for_update_binlog_end_pos(THD* thd,gtid_binlog_pos in that domain tracks the cluster seqno - which is
   exactly the SE checkpoint position, and exactly the position from which IST
   resumes re-binlogging. Seeding it keeps the joiner in lockstep and avoids
   error 1950 from re-binlogging over an ahead position.

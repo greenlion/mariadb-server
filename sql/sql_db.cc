@@ -21,6 +21,7 @@
 #include "mariadb.h"                   /* NO_EMBEDDED_ACCESS_CHECKS */
 #include "sql_priv.h"
 #include "unireg.h"
+#include "mview.h"
 #include "sql_db.h"
 #include "sql_cache.h"                   // query_cache_*
 #include "lock.h"                        // lock_schema_name
@@ -1218,6 +1219,7 @@ mysql_rm_db_internal(THD *thd, const Lex_ident_db &db, bool if_exists,
 update_binlog:
   if (likely(!error))
   {
+    mview_registry_changed();
     /* Log command to ddl log */
     backup_log_info ddl_log;
     bzero(&ddl_log, sizeof(ddl_log));

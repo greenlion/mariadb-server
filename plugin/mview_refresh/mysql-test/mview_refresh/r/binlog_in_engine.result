@@ -1,0 +1,29 @@
+#
+# The daemon reads binary log files only: SYNCHRONOUS is refused if the
+# binary log is in InnoDB
+#
+call mtr.add_suppression("MVIEW_REFRESH");
+SELECT @@global.binlog_storage_engine;
+@@global.binlog_storage_engine
+innodb
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO t VALUES (1, 1);
+CREATE MATERIALIZED VIEW v ENGINE=InnoDB REFRESH SYNCHRONOUS AS SELECT id, v FROM t;
+ERROR HY000: REFRESH SYNCHRONOUS needs a binary log in files, but --binlog-storage-engine is set; use REFRESH MANUAL
+CREATE MATERIALIZED VIEW v ENGINE=InnoDB REFRESH MANUAL AS SELECT id, v FROM t;
+ALTER MATERIALIZED VIEW v REFRESH SYNCHRONOUS;
+ERROR HY000: REFRESH SYNCHRONOUS needs a binary log in files, but --binlog-storage-engine is set; use REFRESH MANUAL
+INSERT INTO t VALUES (2, 2);
+SELECT * FROM v ORDER BY id;
+id	v
+1	1
+REFRESH MATERIALIZED VIEW v;
+SELECT * FROM v ORDER BY id;
+id	v
+1	1
+2	2
+SHOW GLOBAL STATUS LIKE 'Mview_refresh_state';
+Variable_name	Value
+Mview_refresh_state	disabled: the binary log is not in files (--binlog-storage-engine)
+DROP MATERIALIZED VIEW v;
+DROP TABLE t;

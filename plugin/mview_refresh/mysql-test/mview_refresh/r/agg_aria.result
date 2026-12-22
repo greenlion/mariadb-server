@@ -1,0 +1,525 @@
+#
+# SYNCHRONOUS materialized views in Aria of tables in Aria
+#
+call mtr.add_suppression("MVIEW_REFRESH");
+# views: Aria, base tables: Aria
+# Create the views over empty tables
+a_cnt: 1 rows, 0 missing, 0 extra
+a_nog: 1 rows, 0 missing, 0 extra
+a_grp: 0 rows, 0 missing, 0 extra
+a_where: 0 rows, 0 missing, 0 extra
+a_cd: 0 rows, 0 missing, 0 extra
+a_dist: 0 rows, 0 missing, 0 extra
+a_join: 0 rows, 0 missing, 0 extra
+a_left: 0 rows, 0 missing, 0 extra
+SELECT * FROM a_cnt;
+n
+0
+SELECT * FROM a_nog;
+n	cx	sx	mn	mx	sd
+0	0	NULL	NULL	NULL	NULL
+# From empty: the first rows, NULL arguments and a NULL group key
+INSERT INTO t VALUES (1, 'a', 5, 1.50);
+a_cnt: 1 rows, 0 missing, 0 extra
+a_nog: 1 rows, 0 missing, 0 extra
+a_grp: 1 rows, 0 missing, 0 extra
+a_where: 0 rows, 0 missing, 0 extra
+a_cd: 1 rows, 0 missing, 0 extra
+a_dist: 1 rows, 0 missing, 0 extra
+a_join: 0 rows, 0 missing, 0 extra
+a_left: 0 rows, 0 missing, 0 extra
+INSERT INTO t VALUES (2, 'a', 20, 2.50), (3, 'b', NULL, NULL), (4, NULL, 30, 10.00), (5, NULL, NULL, 0.25), (6, 'b', 11, NULL);
+a_cnt: 1 rows, 0 missing, 0 extra
+a_nog: 1 rows, 0 missing, 0 extra
+a_grp: 3 rows, 0 missing, 0 extra
+a_where: 3 rows, 0 missing, 0 extra
+a_cd: 3 rows, 0 missing, 0 extra
+a_dist: 6 rows, 0 missing, 0 extra
+a_join: 0 rows, 0 missing, 0 extra
+a_left: 0 rows, 0 missing, 0 extra
+SELECT * FROM a_cnt;
+n
+6
+SELECT * FROM a_grp ORDER BY g;
+g	n	cx	sx	ad	mn	mxd
+NULL	2	1	30	5.125000	30	10.00
+a	2	2	25	2.000000	5	2.50
+b	2	1	11	NULL	11	NULL
+# Updates of the arguments: to and from NULL
+UPDATE t SET x = x + 1, d = d * 2 WHERE id IN (1, 2);
+a_cnt: 1 rows, 0 missing, 0 extra
+a_nog: 1 rows, 0 missing, 0 extra
+a_grp: 3 rows, 0 missing, 0 extra
+a_where: 3 rows, 0 missing, 0 extra
+a_cd: 3 rows, 0 missing, 0 extra
+a_dist: 6 rows, 0 missing, 0 extra
+a_join: 0 rows, 0 missing, 0 extra
+a_left: 0 rows, 0 missing, 0 extra
+UPDATE t SET x = NULL WHERE id = 2;
+a_cnt: 1 rows, 0 missing, 0 extra
+a_nog: 1 rows, 0 missing, 0 extra
+a_grp: 3 rows, 0 missing, 0 extra
+a_where: 2 rows, 0 missing, 0 extra
+a_cd: 3 rows, 0 missing, 0 extra
+a_dist: 6 rows, 0 missing, 0 extra
+a_join: 0 rows, 0 missing, 0 extra
+a_left: 0 rows, 0 missing, 0 extra
+UPDATE t SET x = 7, d = 7.77 WHERE id = 3;
+a_cnt: 1 rows, 0 missing, 0 extra
+a_nog: 1 rows, 0 missing, 0 extra
+a_grp: 3 rows, 0 missing, 0 extra
+a_where: 2 rows, 0 missing, 0 extra
+a_cd: 3 rows, 0 missing, 0 extra
+a_dist: 6 rows, 0 missing, 0 extra
+a_join: 0 rows, 0 missing, 0 extra
+a_left: 0 rows, 0 missing, 0 extra
+# MIN and MAX: a new extreme, then the extreme is lost
+INSERT INTO t VALUES (7, 'a', -100, 999.99);
+a_cnt: 1 rows, 0 missing, 0 extra
+a_nog: 1 rows, 0 missing, 0 extra
+a_grp: 3 rows, 0 missing, 0 extra
+a_where: 2 rows, 0 missing, 0 extra
+a_cd: 3 rows, 0 missing, 0 extra
+a_dist: 7 rows, 0 missing, 0 extra
+a_join: 0 rows, 0 missing, 0 extra
+a_left: 0 rows, 0 missing, 0 extra
+DELETE FROM t WHERE id = 7;
+a_cnt: 1 rows, 0 missing, 0 extra
+a_nog: 1 rows, 0 missing, 0 extra
+a_grp: 3 rows, 0 missing, 0 extra
+a_where: 2 rows, 0 missing, 0 extra
+a_cd: 3 rows, 0 missing, 0 extra
+a_dist: 6 rows, 0 missing, 0 extra
+a_join: 0 rows, 0 missing, 0 extra
+a_left: 0 rows, 0 missing, 0 extra
+UPDATE t SET x = 1000 WHERE id = 1;
+a_cnt: 1 rows, 0 missing, 0 extra
+a_nog: 1 rows, 0 missing, 0 extra
+a_grp: 3 rows, 0 missing, 0 extra
+a_where: 3 rows, 0 missing, 0 extra
+a_cd: 3 rows, 0 missing, 0 extra
+a_dist: 6 rows, 0 missing, 0 extra
+a_join: 0 rows, 0 missing, 0 extra
+a_left: 0 rows, 0 missing, 0 extra
+UPDATE t SET x = 6 WHERE id = 1;
+a_cnt: 1 rows, 0 missing, 0 extra
+a_nog: 1 rows, 0 missing, 0 extra
+a_grp: 3 rows, 0 missing, 0 extra
+a_where: 2 rows, 0 missing, 0 extra
+a_cd: 3 rows, 0 missing, 0 extra
+a_dist: 6 rows, 0 missing, 0 extra
+a_join: 0 rows, 0 missing, 0 extra
+a_left: 0 rows, 0 missing, 0 extra
+# A row moves between groups, to the NULL group and into a new group
+UPDATE t SET g = 'b' WHERE id = 1;
+a_cnt: 1 rows, 0 missing, 0 extra
+a_nog: 1 rows, 0 missing, 0 extra
+a_grp: 3 rows, 0 missing, 0 extra
+a_where: 2 rows, 0 missing, 0 extra
+a_cd: 3 rows, 0 missing, 0 extra
+a_dist: 6 rows, 0 missing, 0 extra
+a_join: 0 rows, 0 missing, 0 extra
+a_left: 0 rows, 0 missing, 0 extra
+UPDATE t SET g = NULL WHERE id = 6;
+a_cnt: 1 rows, 0 missing, 0 extra
+a_nog: 1 rows, 0 missing, 0 extra
+a_grp: 3 rows, 0 missing, 0 extra
+a_where: 1 rows, 0 missing, 0 extra
+a_cd: 3 rows, 0 missing, 0 extra
+a_dist: 6 rows, 0 missing, 0 extra
+a_join: 0 rows, 0 missing, 0 extra
+a_left: 0 rows, 0 missing, 0 extra
+UPDATE t SET g = 'new' WHERE id = 4;
+a_cnt: 1 rows, 0 missing, 0 extra
+a_nog: 1 rows, 0 missing, 0 extra
+a_grp: 4 rows, 0 missing, 0 extra
+a_where: 2 rows, 0 missing, 0 extra
+a_cd: 4 rows, 0 missing, 0 extra
+a_dist: 6 rows, 0 missing, 0 extra
+a_join: 0 rows, 0 missing, 0 extra
+a_left: 0 rows, 0 missing, 0 extra
+# ... and the WHERE of a_where: a row starts and stops to qualify
+UPDATE t SET x = 50 WHERE id = 3;
+a_cnt: 1 rows, 0 missing, 0 extra
+a_nog: 1 rows, 0 missing, 0 extra
+a_grp: 4 rows, 0 missing, 0 extra
+a_where: 3 rows, 0 missing, 0 extra
+a_cd: 4 rows, 0 missing, 0 extra
+a_dist: 6 rows, 0 missing, 0 extra
+a_join: 0 rows, 0 missing, 0 extra
+a_left: 0 rows, 0 missing, 0 extra
+UPDATE t SET x = 1 WHERE id = 3;
+a_cnt: 1 rows, 0 missing, 0 extra
+a_nog: 1 rows, 0 missing, 0 extra
+a_grp: 4 rows, 0 missing, 0 extra
+a_where: 2 rows, 0 missing, 0 extra
+a_cd: 4 rows, 0 missing, 0 extra
+a_dist: 6 rows, 0 missing, 0 extra
+a_join: 0 rows, 0 missing, 0 extra
+a_left: 0 rows, 0 missing, 0 extra
+# Groups disappear and appear; a primary key changes
+DELETE FROM t WHERE g = 'new';
+a_cnt: 1 rows, 0 missing, 0 extra
+a_nog: 1 rows, 0 missing, 0 extra
+a_grp: 3 rows, 0 missing, 0 extra
+a_where: 1 rows, 0 missing, 0 extra
+a_cd: 3 rows, 0 missing, 0 extra
+a_dist: 5 rows, 0 missing, 0 extra
+a_join: 0 rows, 0 missing, 0 extra
+a_left: 0 rows, 0 missing, 0 extra
+DELETE FROM t WHERE g IS NULL;
+a_cnt: 1 rows, 0 missing, 0 extra
+a_nog: 1 rows, 0 missing, 0 extra
+a_grp: 2 rows, 0 missing, 0 extra
+a_where: 0 rows, 0 missing, 0 extra
+a_cd: 2 rows, 0 missing, 0 extra
+a_dist: 3 rows, 0 missing, 0 extra
+a_join: 0 rows, 0 missing, 0 extra
+a_left: 0 rows, 0 missing, 0 extra
+INSERT INTO t VALUES (8, NULL, 8, 8.00), (9, 'z', 9, 9.00);
+UPDATE t SET id = 90 WHERE id = 9;
+a_cnt: 1 rows, 0 missing, 0 extra
+a_nog: 1 rows, 0 missing, 0 extra
+a_grp: 4 rows, 0 missing, 0 extra
+a_where: 0 rows, 0 missing, 0 extra
+a_cd: 4 rows, 0 missing, 0 extra
+a_dist: 5 rows, 0 missing, 0 extra
+a_join: 0 rows, 0 missing, 0 extra
+a_left: 0 rows, 0 missing, 0 extra
+# Duplicates for COUNT(DISTINCT) and SELECT DISTINCT
+INSERT INTO t VALUES (10, 'z', 9, 1.00), (11, 'z', 9, 2.00), (12, 'z', 10, 3.00);
+a_cnt: 1 rows, 0 missing, 0 extra
+a_nog: 1 rows, 0 missing, 0 extra
+a_grp: 4 rows, 0 missing, 0 extra
+a_where: 0 rows, 0 missing, 0 extra
+a_cd: 4 rows, 0 missing, 0 extra
+a_dist: 6 rows, 0 missing, 0 extra
+a_join: 0 rows, 0 missing, 0 extra
+a_left: 0 rows, 0 missing, 0 extra
+DELETE FROM t WHERE id = 10;
+a_cnt: 1 rows, 0 missing, 0 extra
+a_nog: 1 rows, 0 missing, 0 extra
+a_grp: 4 rows, 0 missing, 0 extra
+a_where: 0 rows, 0 missing, 0 extra
+a_cd: 4 rows, 0 missing, 0 extra
+a_dist: 6 rows, 0 missing, 0 extra
+a_join: 0 rows, 0 missing, 0 extra
+a_left: 0 rows, 0 missing, 0 extra
+DELETE FROM t WHERE id IN (11, 90);
+a_cnt: 1 rows, 0 missing, 0 extra
+a_nog: 1 rows, 0 missing, 0 extra
+a_grp: 4 rows, 0 missing, 0 extra
+a_where: 0 rows, 0 missing, 0 extra
+a_cd: 4 rows, 0 missing, 0 extra
+a_dist: 5 rows, 0 missing, 0 extra
+a_join: 0 rows, 0 missing, 0 extra
+a_left: 0 rows, 0 missing, 0 extra
+# Several statements and a rollback in the same batch
+BEGIN;
+INSERT INTO t VALUES (20, 'q', 1, 1.00), (21, 'q', 2, 2.00);
+UPDATE t SET x = x * 10 WHERE g = 'q';
+DELETE FROM t WHERE id = 20;
+INSERT INTO t VALUES (22, 'q', 3, 3.00);
+COMMIT;
+BEGIN;
+INSERT INTO t VALUES (30, 'rolled', 1, 1.00);
+UPDATE t SET x = 0;
+ROLLBACK;
+Warnings:
+Warning	1196	Some non-transactional changed tables couldn't be rolled back
+a_cnt: 1 rows, 0 missing, 0 extra
+a_nog: 1 rows, 0 missing, 0 extra
+a_grp: 6 rows, 0 missing, 0 extra
+a_where: 0 rows, 0 missing, 0 extra
+a_cd: 6 rows, 0 missing, 0 extra
+a_dist: 6 rows, 0 missing, 0 extra
+a_join: 0 rows, 0 missing, 0 extra
+a_left: 0 rows, 0 missing, 0 extra
+# To empty and back
+DELETE FROM t;
+a_cnt: 1 rows, 0 missing, 0 extra
+a_nog: 1 rows, 0 missing, 0 extra
+a_grp: 0 rows, 0 missing, 0 extra
+a_where: 0 rows, 0 missing, 0 extra
+a_cd: 0 rows, 0 missing, 0 extra
+a_dist: 0 rows, 0 missing, 0 extra
+a_join: 0 rows, 0 missing, 0 extra
+a_left: 0 rows, 0 missing, 0 extra
+SELECT * FROM a_cnt;
+n
+0
+SELECT * FROM a_nog;
+n	cx	sx	mn	mx	sd
+0	0	NULL	NULL	NULL	NULL
+SELECT COUNT(*) FROM a_grp;
+COUNT(*)
+0
+INSERT INTO t VALUES (1, 'a', 1, 1.00), (2, 'a', 2, 2.00), (3, 'b', 30, 3.00), (4, NULL, 40, NULL);
+a_cnt: 1 rows, 0 missing, 0 extra
+a_nog: 1 rows, 0 missing, 0 extra
+a_grp: 3 rows, 0 missing, 0 extra
+a_where: 2 rows, 0 missing, 0 extra
+a_cd: 3 rows, 0 missing, 0 extra
+a_dist: 4 rows, 0 missing, 0 extra
+a_join: 0 rows, 0 missing, 0 extra
+a_left: 0 rows, 0 missing, 0 extra
+# Join views: one side, the other side, both sides in one transaction
+INSERT INTO c VALUES (1, 'ann', 'north'), (2, 'bob', 'south'), (3, 'cy', 'north'), (4, 'dee', NULL);
+a_cnt: 1 rows, 0 missing, 0 extra
+a_nog: 1 rows, 0 missing, 0 extra
+a_grp: 3 rows, 0 missing, 0 extra
+a_where: 2 rows, 0 missing, 0 extra
+a_cd: 3 rows, 0 missing, 0 extra
+a_dist: 4 rows, 0 missing, 0 extra
+a_join: 0 rows, 0 missing, 0 extra
+a_left: 4 rows, 0 missing, 0 extra
+INSERT INTO o VALUES (10, 1, 15.50), (11, 1, 250.00), (12, 2, 99.99), (13, NULL, 5.00), (14, 4, 1.00);
+a_cnt: 1 rows, 0 missing, 0 extra
+a_nog: 1 rows, 0 missing, 0 extra
+a_grp: 3 rows, 0 missing, 0 extra
+a_where: 2 rows, 0 missing, 0 extra
+a_cd: 3 rows, 0 missing, 0 extra
+a_dist: 4 rows, 0 missing, 0 extra
+a_join: 3 rows, 0 missing, 0 extra
+a_left: 4 rows, 0 missing, 0 extra
+UPDATE o SET amount = amount + 1 WHERE c_id = 1;
+a_cnt: 1 rows, 0 missing, 0 extra
+a_nog: 1 rows, 0 missing, 0 extra
+a_grp: 3 rows, 0 missing, 0 extra
+a_where: 2 rows, 0 missing, 0 extra
+a_cd: 3 rows, 0 missing, 0 extra
+a_dist: 4 rows, 0 missing, 0 extra
+a_join: 3 rows, 0 missing, 0 extra
+a_left: 4 rows, 0 missing, 0 extra
+UPDATE c SET region = 'south' WHERE id = 1;
+a_cnt: 1 rows, 0 missing, 0 extra
+a_nog: 1 rows, 0 missing, 0 extra
+a_grp: 3 rows, 0 missing, 0 extra
+a_where: 2 rows, 0 missing, 0 extra
+a_cd: 3 rows, 0 missing, 0 extra
+a_dist: 4 rows, 0 missing, 0 extra
+a_join: 2 rows, 0 missing, 0 extra
+a_left: 4 rows, 0 missing, 0 extra
+BEGIN;
+INSERT INTO c VALUES (5, 'eve', 'east');
+INSERT INTO o VALUES (15, 5, 500.00), (16, 3, 30.00);
+UPDATE c SET region = 'east' WHERE id = 2;
+UPDATE o SET c_id = 5 WHERE id = 13;
+DELETE FROM o WHERE id = 11;
+UPDATE c SET name = 'ANN' WHERE id = 1;
+COMMIT;
+a_cnt: 1 rows, 0 missing, 0 extra
+a_nog: 1 rows, 0 missing, 0 extra
+a_grp: 3 rows, 0 missing, 0 extra
+a_where: 2 rows, 0 missing, 0 extra
+a_cd: 3 rows, 0 missing, 0 extra
+a_dist: 4 rows, 0 missing, 0 extra
+a_join: 4 rows, 0 missing, 0 extra
+a_left: 5 rows, 0 missing, 0 extra
+# LEFT JOIN: a customer loses its last order and gets one again
+DELETE FROM o WHERE c_id = 4;
+a_cnt: 1 rows, 0 missing, 0 extra
+a_nog: 1 rows, 0 missing, 0 extra
+a_grp: 3 rows, 0 missing, 0 extra
+a_where: 2 rows, 0 missing, 0 extra
+a_cd: 3 rows, 0 missing, 0 extra
+a_dist: 4 rows, 0 missing, 0 extra
+a_join: 3 rows, 0 missing, 0 extra
+a_left: 5 rows, 0 missing, 0 extra
+INSERT INTO o VALUES (17, 4, 4.00);
+a_cnt: 1 rows, 0 missing, 0 extra
+a_nog: 1 rows, 0 missing, 0 extra
+a_grp: 3 rows, 0 missing, 0 extra
+a_where: 2 rows, 0 missing, 0 extra
+a_cd: 3 rows, 0 missing, 0 extra
+a_dist: 4 rows, 0 missing, 0 extra
+a_join: 4 rows, 0 missing, 0 extra
+a_left: 5 rows, 0 missing, 0 extra
+DELETE FROM c WHERE id = 5;
+a_cnt: 1 rows, 0 missing, 0 extra
+a_nog: 1 rows, 0 missing, 0 extra
+a_grp: 3 rows, 0 missing, 0 extra
+a_where: 2 rows, 0 missing, 0 extra
+a_cd: 3 rows, 0 missing, 0 extra
+a_dist: 4 rows, 0 missing, 0 extra
+a_join: 4 rows, 0 missing, 0 extra
+a_left: 4 rows, 0 missing, 0 extra
+UPDATE c SET id = 40 WHERE id = 4;
+UPDATE o SET c_id = 40 WHERE c_id = 4;
+a_cnt: 1 rows, 0 missing, 0 extra
+a_nog: 1 rows, 0 missing, 0 extra
+a_grp: 3 rows, 0 missing, 0 extra
+a_where: 2 rows, 0 missing, 0 extra
+a_cd: 3 rows, 0 missing, 0 extra
+a_dist: 4 rows, 0 missing, 0 extra
+a_join: 4 rows, 0 missing, 0 extra
+a_left: 4 rows, 0 missing, 0 extra
+# the biggest order of a region goes away
+DELETE FROM o WHERE id = 15;
+UPDATE o SET amount = 0.01 WHERE id = 12;
+a_cnt: 1 rows, 0 missing, 0 extra
+a_nog: 1 rows, 0 missing, 0 extra
+a_grp: 3 rows, 0 missing, 0 extra
+a_where: 2 rows, 0 missing, 0 extra
+a_cd: 3 rows, 0 missing, 0 extra
+a_dist: 4 rows, 0 missing, 0 extra
+a_join: 4 rows, 0 missing, 0 extra
+a_left: 4 rows, 0 missing, 0 extra
+# Many rows
+Warnings:
+Note	1265	Data truncated for column 'd' at row 1
+Note	1265	Data truncated for column 'd' at row 3
+Note	1265	Data truncated for column 'd' at row 4
+Note	1265	Data truncated for column 'd' at row 5
+Note	1265	Data truncated for column 'd' at row 6
+Note	1265	Data truncated for column 'd' at row 7
+Note	1265	Data truncated for column 'd' at row 8
+Note	1265	Data truncated for column 'd' at row 10
+Note	1265	Data truncated for column 'd' at row 11
+Note	1265	Data truncated for column 'd' at row 12
+Note	1265	Data truncated for column 'd' at row 13
+Note	1265	Data truncated for column 'd' at row 14
+Note	1265	Data truncated for column 'd' at row 15
+Note	1265	Data truncated for column 'd' at row 17
+Note	1265	Data truncated for column 'd' at row 18
+Note	1265	Data truncated for column 'd' at row 19
+Note	1265	Data truncated for column 'd' at row 20
+Note	1265	Data truncated for column 'd' at row 21
+Note	1265	Data truncated for column 'd' at row 22
+Note	1265	Data truncated for column 'd' at row 24
+Note	1265	Data truncated for column 'd' at row 25
+Note	1265	Data truncated for column 'd' at row 26
+Note	1265	Data truncated for column 'd' at row 27
+Note	1265	Data truncated for column 'd' at row 28
+Note	1265	Data truncated for column 'd' at row 29
+Note	1265	Data truncated for column 'd' at row 31
+Note	1265	Data truncated for column 'd' at row 32
+Note	1265	Data truncated for column 'd' at row 33
+Note	1265	Data truncated for column 'd' at row 34
+Note	1265	Data truncated for column 'd' at row 35
+Note	1265	Data truncated for column 'd' at row 36
+Note	1265	Data truncated for column 'd' at row 38
+Note	1265	Data truncated for column 'd' at row 39
+Note	1265	Data truncated for column 'd' at row 40
+Note	1265	Data truncated for column 'd' at row 41
+Note	1265	Data truncated for column 'd' at row 42
+Note	1265	Data truncated for column 'd' at row 43
+Note	1265	Data truncated for column 'd' at row 45
+Note	1265	Data truncated for column 'd' at row 46
+Note	1265	Data truncated for column 'd' at row 47
+Note	1265	Data truncated for column 'd' at row 48
+Note	1265	Data truncated for column 'd' at row 49
+Note	1265	Data truncated for column 'd' at row 50
+Note	1265	Data truncated for column 'd' at row 52
+Note	1265	Data truncated for column 'd' at row 53
+Note	1265	Data truncated for column 'd' at row 54
+Note	1265	Data truncated for column 'd' at row 55
+Note	1265	Data truncated for column 'd' at row 56
+Note	1265	Data truncated for column 'd' at row 57
+Note	1265	Data truncated for column 'd' at row 59
+Note	1265	Data truncated for column 'd' at row 60
+Note	1265	Data truncated for column 'd' at row 61
+Note	1265	Data truncated for column 'd' at row 62
+Note	1265	Data truncated for column 'd' at row 63
+Note	1265	Data truncated for column 'd' at row 64
+Note	1265	Data truncated for column 'd' at row 66
+Note	1265	Data truncated for column 'd' at row 67
+Note	1265	Data truncated for column 'd' at row 68
+Note	1265	Data truncated for column 'd' at row 69
+Note	1265	Data truncated for column 'd' at row 70
+Note	1265	Data truncated for column 'd' at row 71
+Note	1265	Data truncated for column 'd' at row 73
+Note	1265	Data truncated for column 'd' at row 74
+Note	1265	Data truncated for column 'd' at row 75
+a_cnt: 1 rows, 0 missing, 0 extra
+a_nog: 1 rows, 0 missing, 0 extra
+a_grp: 53 rows, 0 missing, 0 extra
+a_where: 52 rows, 0 missing, 0 extra
+a_cd: 53 rows, 0 missing, 0 extra
+a_dist: 604 rows, 0 missing, 0 extra
+a_join: 11 rows, 0 missing, 0 extra
+a_left: 104 rows, 0 missing, 0 extra
+DELETE FROM t WHERE id >= 1000 AND id MOD 3 = 0;
+UPDATE c SET region = 'moved' WHERE id BETWEEN 1050 AND 1069;
+DELETE FROM o WHERE id >= 1000 AND id MOD 5 = 0;
+a_cnt: 1 rows, 0 missing, 0 extra
+a_nog: 1 rows, 0 missing, 0 extra
+a_grp: 53 rows, 0 missing, 0 extra
+a_where: 52 rows, 0 missing, 0 extra
+a_cd: 53 rows, 0 missing, 0 extra
+a_dist: 404 rows, 0 missing, 0 extra
+a_join: 12 rows, 0 missing, 0 extra
+a_left: 104 rows, 0 missing, 0 extra
+# binlog_row_image=MINIMAL: the views cannot be updated from the row
+# images and are refreshed instead
+SET SESSION binlog_row_image = MINIMAL;
+UPDATE t SET x = x + 5 WHERE id IN (1, 2);
+DELETE FROM o WHERE id = 16;
+SET SESSION binlog_row_image = FULL;
+a_cnt: 1 rows, 0 missing, 0 extra
+a_nog: 1 rows, 0 missing, 0 extra
+a_grp: 53 rows, 0 missing, 0 extra
+a_where: 52 rows, 0 missing, 0 extra
+a_cd: 53 rows, 0 missing, 0 extra
+a_dist: 404 rows, 0 missing, 0 extra
+a_join: 11 rows, 0 missing, 0 extra
+a_left: 104 rows, 0 missing, 0 extra
+views_were_refreshed
+1
+# and are updated from the row images again afterwards
+INSERT INTO t VALUES (5000, 'after', 1, 1.00);
+INSERT INTO o VALUES (5000, 1, 1.00);
+a_cnt: 1 rows, 0 missing, 0 extra
+a_nog: 1 rows, 0 missing, 0 extra
+a_grp: 54 rows, 0 missing, 0 extra
+a_where: 52 rows, 0 missing, 0 extra
+a_cd: 54 rows, 0 missing, 0 extra
+a_dist: 405 rows, 0 missing, 0 extra
+a_join: 11 rows, 0 missing, 0 extra
+a_left: 104 rows, 0 missing, 0 extra
+a_cnt: 1 rows, 0 missing, 0 extra
+a_nog: 1 rows, 0 missing, 0 extra
+a_grp: 54 rows, 0 missing, 0 extra
+a_where: 52 rows, 0 missing, 0 extra
+a_cd: 54 rows, 0 missing, 0 extra
+a_dist: 405 rows, 0 missing, 0 extra
+a_join: 11 rows, 0 missing, 0 extra
+a_left: 104 rows, 0 missing, 0 extra
+# The contents, for the record
+SELECT * FROM a_cnt;
+n
+405
+SELECT * FROM a_nog;
+n	cx	sx	mn	mx	sd
+405	405	19230	0	96	74235.58
+SELECT * FROM a_join ORDER BY region;
+region	n	total	biggest
+NULL	1	4.00	4.00
+east	1	0.01	0.01
+moved	32	3792.00	126.90
+r0	26	3169.70	139.30
+r1	26	3165.30	139.40
+r2	21	2559.70	138.80
+r3	24	2928.60	139.60
+r4	21	2569.50	139.70
+r5	24	2936.90	139.80
+r6	26	3178.30	139.90
+south	2	17.50	16.50
+SELECT * FROM a_left WHERE id < 100 ORDER BY id;
+id	name	orders	total
+1	ANN	2	17.50
+2	bob	1	0.01
+3	cy	0	NULL
+40	dee	1	4.00
+SELECT VARIABLE_VALUE AS stale_views FROM information_schema.global_status WHERE VARIABLE_NAME = 'Mview_refresh_stale_views';
+stale_views
+0
+DROP MATERIALIZED VIEW a_cnt;
+DROP MATERIALIZED VIEW a_nog;
+DROP MATERIALIZED VIEW a_grp;
+DROP MATERIALIZED VIEW a_where;
+DROP MATERIALIZED VIEW a_cd;
+DROP MATERIALIZED VIEW a_dist;
+DROP MATERIALIZED VIEW a_join;
+DROP MATERIALIZED VIEW a_left;
+DROP TABLE t, c, o;

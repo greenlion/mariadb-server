@@ -1,0 +1,45 @@
+--source include/have_innodb.inc
+--source include/have_binlog_format_row.inc
+call mtr.add_suppression("MVIEW_REFRESH");
+call mtr.add_suppression("Found [0-9]+ prepared XA transactions");
+
+--echo #
+--echo # XA transactions: prepared, a restart, then commit or rollback
+--echo #
+CREATE TABLE t (id INT PRIMARY KEY, g INT, v INT) ENGINE=InnoDB;
+INSERT INTO t VALUES (1, 1, 1), (2, 1, 2);
+--let $sel_v= SELECT id, g, v FROM t
+--let $sel_a= SELECT g, COUNT(*) AS n, SUM(v) AS s FROM t GROUP BY g
+eval CREATE MATERIALIZED VIEW v ENGINE=InnoDB AS $sel_v;
+eval CREATE MATERIALIZED VIEW a ENGINE=InnoDB AS $sel_a;
+--connect (c1,localhost,root)
+XA START 'one';
+INSERT INTO t VALUES (3, 2, 3);
+XA END 'one';
+XA PREPARE 'one';
+--connect (c2,localhost,root)
+XA START 'two', 'b', 7;
+INSERT INTO t VALUES (4, 2, 4);
+XA END 'two', 'b', 7;
+XA PREPARE 'two', 'b', 7;
+--connection default
+INSERT INTO t VALUES (5, 3, 5);
+--source ../include/wait.inc
+SELECT * FROM v ORDER BY id;
+--disconnect c1
+--disconnect c2
+--source include/restart_mysqld.inc
+INSERT INTO t VALUES (6, 3, 6);
+--source ../include/wait.inc
+SELECT * FROM v ORDER BY id;
+XA COMMIT 'one';
+XA ROLLBACK 'two', 'b', 7;
+--let $mview= v
+--let $mview_select= $sel_v
+--source ../include/check.inc
+--let $mview= a
+--let $mview_select= $sel_a
+--source ../include/check.inc
+SELECT * FROM v ORDER BY id;
+DROP MATERIALIZED VIEW v, a;
+DROP TABLE t;

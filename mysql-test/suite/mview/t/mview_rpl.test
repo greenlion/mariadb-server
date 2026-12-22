@@ -31,6 +31,8 @@ REFRESH MATERIALIZED VIEW mv_j;
 REFRESH MATERIALIZED VIEW mv_w;
 REFRESH MATERIALIZED VIEW mv_a;
 REFRESH MATERIALIZED VIEW mv_aw;
+# The reason depends on the binlog format
+--replace_regex /(materialized views now: ).*/\1REASON/
 ALTER MATERIALIZED VIEW mv_w REFRESH SYNCHRONOUS;
 DROP MATERIALIZED VIEW mv_j;
 --sync_slave_with_master

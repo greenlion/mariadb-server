@@ -12466,4 +12466,6 @@ ER_MVIEW_USE_DROP_MVIEW
 ER_MVIEW_BAD_METADATA
         eng "The metadata of materialized view '%-.192s.%-.192s' cannot be read: %s"
 ER_MVIEW_NOT_MAINTAINED
-        eng "REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views automatically yet; use REFRESH MATERIALIZED VIEW"
+        eng "REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: %s"
+ER_MVIEW_BINLOG_IN_ENGINE
+        eng "REFRESH SYNCHRONOUS needs a binary log in files, but --binlog-storage-engine is set; use REFRESH MANUAL"

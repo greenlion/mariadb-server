@@ -1,0 +1,7 @@
+--echo #
+--echo # SYNCHRONOUS materialized views in InnoDB of tables in InnoDB
+--echo #
+--source include/have_innodb.inc
+--let $view_engine= InnoDB
+--let $base_engine= InnoDB
+--source ../include/stddev.inc

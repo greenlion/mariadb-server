@@ -46,7 +46,9 @@
 
 #include <atomic>
 #include <cstdint>
+#include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 class THD;
@@ -81,6 +83,11 @@ struct Mview_table
   std::vector<std::string> key_columns;
   /// Every column of the instance that the view references, plus the key
   std::vector<std::string> ref_columns;
+
+  // Set by mview_load_all() only
+  /// Positions of pk_columns and ref_columns among the columns of the table
+  std::vector<unsigned> pk_ordinals, ref_ordinals;
+  bool key_nullable= false;
 };
 
 /** One stored aggregate state of an aggregate view */
@@ -149,7 +156,66 @@ struct Mview_def
   std::string count_column;
   std::vector<Mview_agg_state> states;
   std::string state_name;  ///< Binary log position table, in schema db
+
+  // Set by mview_load_all() only
+  std::string problem;         ///< Why the view cannot be maintained
+  bool transactional= false;   ///< Changes of the view can be rolled back
 };
+
+/** Schema and name of a table */
+typedef std::pair<std::string, std::string> Mview_table_name;
+
+/**
+  A foreign key with a referential action. The storage engine changes the
+  rows of the referencing table itself: there are no row events for them.
+*/
+struct Mview_cascade
+{
+  Mview_table_name parent;
+  std::vector<std::string> parent_columns;
+  bool on_update= false, on_delete= false;
+};
+
+/**
+  A table that is read by a view, or whose changes cascade to such a table:
+  what is needed to decode its row events. The Table_map event itself does
+  not have the signedness and the character sets, unless
+  binlog_row_metadata says so.
+*/
+struct Mview_base_table
+{
+  std::string engine;
+  std::vector<std::string> columns;
+  std::vector<bool> is_unsigned;
+  std::vector<unsigned> collations;
+  /// As in the Table_map event
+  std::vector<unsigned char> binlog_types, binlog_metadata, null_bits;
+  std::vector<Mview_cascade> cascades;
+};
+
+typedef std::map<Mview_table_name, Mview_base_table> Mview_base_tables;
+
+/**
+  Load the definitions of all materialized views and describe their base
+  tables. The transactional metadata locks that this takes are released by
+  the caller.
+
+  @retval true  error, reported in the diagnostics area: try again
+*/
+bool mview_load_all(THD *thd, std::vector<Mview_def> *views,
+                    Mview_base_tables *tables);
+
+/** The schema or the name is not the one of a materialized view any more */
+void mview_registry_changed();
+
+/** Is there a thread that maintains the SYNCHRONOUS views */
+extern std::atomic<bool> mview_maintainer_running;
+
+/**
+  Why this server cannot maintain SYNCHRONOUS views from its binary log.
+  @retval NULL  it can
+*/
+const char *mview_binlog_problem();
 
 /** Incremented when a materialized view is created, dropped, altered or
     refreshed */

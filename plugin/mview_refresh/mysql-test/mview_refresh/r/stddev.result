@@ -1,0 +1,135 @@
+#
+# SYNCHRONOUS materialized views in InnoDB of tables in InnoDB
+#
+Warnings:
+Note	1265	Data truncated for column 'd' at row 1
+Note	1265	Data truncated for column 'd' at row 2
+Note	1265	Data truncated for column 'd' at row 3
+Note	1265	Data truncated for column 'd' at row 4
+Note	1265	Data truncated for column 'd' at row 5
+Note	1265	Data truncated for column 'd' at row 6
+Note	1265	Data truncated for column 'd' at row 8
+Note	1265	Data truncated for column 'd' at row 9
+Note	1265	Data truncated for column 'd' at row 10
+Note	1265	Data truncated for column 'd' at row 11
+Note	1265	Data truncated for column 'd' at row 12
+Note	1265	Data truncated for column 'd' at row 13
+Note	1265	Data truncated for column 'd' at row 15
+Note	1265	Data truncated for column 'd' at row 16
+Note	1265	Data truncated for column 'd' at row 17
+Note	1265	Data truncated for column 'd' at row 18
+Note	1265	Data truncated for column 'd' at row 19
+Note	1265	Data truncated for column 'd' at row 21
+Note	1265	Data truncated for column 'd' at row 22
+Note	1265	Data truncated for column 'd' at row 23
+Note	1265	Data truncated for column 'd' at row 24
+Note	1265	Data truncated for column 'd' at row 25
+Note	1265	Data truncated for column 'd' at row 26
+Note	1265	Data truncated for column 'd' at row 28
+Note	1265	Data truncated for column 'd' at row 29
+Note	1265	Data truncated for column 'd' at row 30
+Note	1265	Data truncated for column 'd' at row 31
+Note	1265	Data truncated for column 'd' at row 32
+Note	1265	Data truncated for column 'd' at row 33
+Note	1265	Data truncated for column 'd' at row 35
+Note	1265	Data truncated for column 'd' at row 36
+Note	1265	Data truncated for column 'd' at row 37
+Note	1265	Data truncated for column 'd' at row 38
+Note	1265	Data truncated for column 'd' at row 39
+Note	1265	Data truncated for column 'd' at row 41
+Note	1265	Data truncated for column 'd' at row 42
+Note	1265	Data truncated for column 'd' at row 43
+Note	1265	Data truncated for column 'd' at row 44
+Note	1265	Data truncated for column 'd' at row 45
+Note	1265	Data truncated for column 'd' at row 46
+Note	1265	Data truncated for column 'd' at row 48
+Note	1265	Data truncated for column 'd' at row 49
+Note	1265	Data truncated for column 'd' at row 50
+Note	1265	Data truncated for column 'd' at row 51
+Note	1265	Data truncated for column 'd' at row 52
+Note	1265	Data truncated for column 'd' at row 53
+Note	1265	Data truncated for column 'd' at row 55
+Note	1265	Data truncated for column 'd' at row 56
+Note	1265	Data truncated for column 'd' at row 57
+Note	1265	Data truncated for column 'd' at row 58
+Note	1265	Data truncated for column 'd' at row 59
+Note	1265	Data truncated for column 'd' at row 61
+Note	1265	Data truncated for column 'd' at row 62
+Note	1265	Data truncated for column 'd' at row 63
+Note	1265	Data truncated for column 'd' at row 64
+Note	1265	Data truncated for column 'd' at row 65
+Note	1265	Data truncated for column 'd' at row 66
+Note	1265	Data truncated for column 'd' at row 68
+Note	1265	Data truncated for column 'd' at row 69
+Note	1265	Data truncated for column 'd' at row 70
+Note	1265	Data truncated for column 'd' at row 71
+Note	1265	Data truncated for column 'd' at row 72
+Note	1265	Data truncated for column 'd' at row 73
+Note	1265	Data truncated for column 'd' at row 75
+# the values of exact numbers come from the count, the sum and the sum of
+# squares; the ones of DOUBLE values are stored and computed again
+SELECT table_name, column_name, generation_expression FROM information_schema.columns
+WHERE table_schema = 'test' AND table_name IN ('sd1', 'sd2', 'sd3') AND column_name IN ('s_samp', 'dv_pop', 'v', 's')
+ORDER BY table_name, ordinal_position;
+table_name	column_name	generation_expression
+sd1	s_samp	sqrt(case when `mv$s0` > 1 then cast(`mv$s0` * `mv$s2` - `mv$s1` * `mv$s1` as double) / (cast(`mv$s0` as double) * (`mv$s0` - 1)) end)
+sd1	dv_pop	case when `mv$s3` > 0 then cast(`mv$s3` * `mv$s5` - `mv$s4` * `mv$s4` as double) / (cast(`mv$s3` as double) * `mv$s3`) end
+sd2	s	sqrt(case when `mv$s0` > 1 then cast(`mv$s0` * `mv$s2` - `mv$s1` * `mv$s1` as double) / (cast(`mv$s0` as double) * (`mv$s0` - 1)) end)
+sd2	v	case when `mv$s3` > 1 then cast(`mv$s3` * `mv$s5` - `mv$s4` * `mv$s4` as double) / (cast(`mv$s3` as double) * (`mv$s3` - 1)) end
+sd3	s	`mv$s0`
+sd1: 9 rows, 0 missing, 0 extra
+sd2: 1 rows, 0 missing, 0 extra
+sd3: 36 rows, 0 missing, 0 extra
+# values change, become NULL and are NULL no more
+UPDATE m SET i = i + 7 WHERE id MOD 5 = 0;
+sd1: 9 rows, 0 missing, 0 extra
+sd2: 1 rows, 0 missing, 0 extra
+sd3: 36 rows, 0 missing, 0 extra
+UPDATE m SET i = NULL, d = d * 3 WHERE grp = 2;
+sd1: 9 rows, 0 missing, 0 extra
+sd2: 1 rows, 0 missing, 0 extra
+sd3: 36 rows, 0 missing, 0 extra
+UPDATE m SET i = id WHERE grp = 2 AND part = 1;
+sd1: 9 rows, 0 missing, 0 extra
+sd2: 1 rows, 0 missing, 0 extra
+sd3: 36 rows, 0 missing, 0 extra
+# groups of one row and of no rows: the deviation of a sample is NULL
+DELETE FROM m WHERE grp = 4 AND id > 4;
+sd1: 9 rows, 0 missing, 0 extra
+sd2: 1 rows, 0 missing, 0 extra
+sd3: 33 rows, 0 missing, 0 extra
+DELETE FROM m WHERE grp = 4;
+sd1: 8 rows, 0 missing, 0 extra
+sd2: 1 rows, 0 missing, 0 extra
+sd3: 32 rows, 0 missing, 0 extra
+DELETE FROM m WHERE grp = 5 AND id <> 5;
+INSERT INTO m VALUES (1000, 20, 0, 5, 5.50, 5.5), (1001, 21, 0, NULL, NULL, NULL);
+sd1: 10 rows, 0 missing, 0 extra
+sd2: 1 rows, 0 missing, 0 extra
+sd3: 31 rows, 0 missing, 0 extra
+INSERT INTO m VALUES (1002, 20, 1, 9, 9.25, 1.5), (1003, 21, 1, 3, 2.00, 2.5);
+sd1: 10 rows, 0 missing, 0 extra
+sd2: 1 rows, 0 missing, 0 extra
+sd3: 33 rows, 0 missing, 0 extra
+# rows move to other groups, many rows change, all rows go
+UPDATE m SET grp = grp + 1 WHERE id MOD 3 = 0;
+sd1: 8 rows, 0 missing, 0 extra
+sd2: 1 rows, 0 missing, 0 extra
+sd3: 24 rows, 0 missing, 0 extra
+UPDATE m SET i = (i * 3 + id) MOD 60, d = d + id / 100, f = f * 1.5;
+sd1: 8 rows, 0 missing, 0 extra
+sd2: 1 rows, 0 missing, 0 extra
+sd3: 24 rows, 0 missing, 0 extra
+DELETE FROM m;
+sd1: 0 rows, 0 missing, 0 extra
+sd2: 1 rows, 0 missing, 0 extra
+sd3: 0 rows, 0 missing, 0 extra
+INSERT INTO m VALUES (1, 1, 1, 10, 1.25, 0.5), (2, 1, 1, 20, 2.50, 1.5), (3, 1, 2, 60, 9.75, 4.5);
+sd1: 1 rows, 0 missing, 0 extra
+sd2: 1 rows, 0 missing, 0 extra
+sd3: 2 rows, 0 missing, 0 extra
+# no view was refreshed completely
+full_refreshes
+0
+DROP MATERIALIZED VIEW sd1, sd2, sd3;
+DROP TABLE m;

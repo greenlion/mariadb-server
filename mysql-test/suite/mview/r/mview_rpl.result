@@ -44,7 +44,7 @@ REFRESH MATERIALIZED VIEW mv_a;
 REFRESH MATERIALIZED VIEW mv_aw;
 ALTER MATERIALIZED VIEW mv_w REFRESH SYNCHRONOUS;
 Warnings:
-Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views automatically yet; use REFRESH MATERIALIZED VIEW
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: REASON
 DROP MATERIALIZED VIEW mv_j;
 connection slave;
 SELECT * FROM mv_w ORDER BY id;

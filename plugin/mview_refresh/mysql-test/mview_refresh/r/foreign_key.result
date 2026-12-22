@@ -1,0 +1,47 @@
+call mtr.add_suppression("MVIEW_REFRESH");
+#
+# Foreign keys: InnoDB does not write the rows of a cascade to the binary log
+#
+CREATE TABLE g (id INT PRIMARY KEY, n INT) ENGINE=InnoDB;
+CREATE TABLE p (id INT PRIMARY KEY, g_id INT, v INT, FOREIGN KEY (g_id) REFERENCES g (id) ON DELETE CASCADE ON UPDATE CASCADE) ENGINE=InnoDB;
+CREATE TABLE c (id INT PRIMARY KEY, p_id INT, w INT, FOREIGN KEY (p_id) REFERENCES p (id) ON DELETE CASCADE ON UPDATE SET NULL) ENGINE=InnoDB;
+INSERT INTO g VALUES (1, 1), (2, 2), (3, 3);
+INSERT INTO p VALUES (10, 1, 1), (11, 1, 2), (20, 2, 3), (30, 3, 4);
+INSERT INTO c VALUES (100, 10, 1), (101, 10, 2), (110, 11, 3), (200, 20, 4), (300, 30, 5), (301, NULL, 6);
+CREATE MATERIALIZED VIEW vc ENGINE=InnoDB AS SELECT c.id, c.p_id, c.w FROM c;
+CREATE MATERIALIZED VIEW vj ENGINE=InnoDB AS SELECT p.id, p.g_id, c.id AS cid, c.w FROM p LEFT JOIN c ON c.p_id = p.id;
+CREATE MATERIALIZED VIEW va ENGINE=InnoDB AS SELECT p_id, COUNT(*) AS n, SUM(w) AS s FROM c GROUP BY p_id;
+vc: 6 rows, 0 missing, 0 extra
+vj: 5 rows, 0 missing, 0 extra
+va: 5 rows, 0 missing, 0 extra
+# the parent of the table
+DELETE FROM p WHERE id = 11;
+vc: 5 rows, 0 missing, 0 extra
+vj: 4 rows, 0 missing, 0 extra
+va: 4 rows, 0 missing, 0 extra
+UPDATE p SET id = 21 WHERE id = 20;
+vc: 5 rows, 0 missing, 0 extra
+vj: 4 rows, 0 missing, 0 extra
+va: 3 rows, 0 missing, 0 extra
+# the parent of the parent, which no view reads
+DELETE FROM g WHERE id = 1;
+vc: 3 rows, 0 missing, 0 extra
+vj: 2 rows, 0 missing, 0 extra
+va: 2 rows, 0 missing, 0 extra
+UPDATE g SET id = 33 WHERE id = 3;
+vc: 3 rows, 0 missing, 0 extra
+vj: 2 rows, 0 missing, 0 extra
+va: 2 rows, 0 missing, 0 extra
+# other changes of a parent
+UPDATE g SET n = n + 1;
+INSERT INTO g VALUES (5, 5);
+vc: 3 rows, 0 missing, 0 extra
+vj: 2 rows, 0 missing, 0 extra
+va: 2 rows, 0 missing, 0 extra
+SELECT * FROM vc ORDER BY id;
+id	p_id	w
+200	NULL	4
+300	30	5
+301	NULL	6
+DROP MATERIALIZED VIEW vc, vj, va;
+DROP TABLE c, p, g;

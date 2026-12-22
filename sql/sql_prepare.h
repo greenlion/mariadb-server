@@ -269,6 +269,12 @@ public:
   }
 
   /**
+    Is there an error message of the last statement. A statement that was
+    killed may fail without one.
+  */
+  bool is_error() const { return m_diagnostics_area.is_error(); }
+
+  /**
     The following members are only valid if execute_direct()
     or move_to_next_result() returned an error.
     They never fail, but if they are called when there is no

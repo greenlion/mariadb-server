@@ -1,0 +1,34 @@
+--source include/have_innodb.inc
+
+CREATE TABLE c (id INT PRIMARY KEY, name VARCHAR(20)) ENGINE=InnoDB;
+CREATE TABLE o (id INT PRIMARY KEY, cid INT, amount DECIMAL(10,2)) ENGINE=InnoDB;
+INSERT INTO c VALUES (1,'a'),(2,'b');
+INSERT INTO o VALUES (1,1,10),(2,1,20),(3,2,5);
+let $j= SELECT o.id, c.name, o.amount FROM o JOIN c ON c.id = o.cid;
+let $a= SELECT cid, COUNT(*) AS n, SUM(amount) AS s, MIN(amount) AS lo, MAX(amount) AS hi, AVG(amount) AS av FROM o GROUP BY cid;
+eval CREATE MATERIALIZED VIEW vj ENGINE=InnoDB REFRESH SYNCHRONOUS AS $j;
+eval CREATE MATERIALIZED VIEW va ENGINE=InnoDB REFRESH SYNCHRONOUS AS $a;
+INSERT INTO o VALUES (4,2,7.5),(5,3,1);
+UPDATE c SET name='bb' WHERE id=2;
+INSERT INTO c VALUES (3,'c');
+let $mview= vj; let $mview_select= $j; --source ../include/check.inc
+let $mview= va; let $mview_select= $a; --source ../include/check.inc
+# The daemon may read the CREATE TABLE after the views exist, and refresh them
+let $before= query_get_value(SHOW STATUS LIKE 'Mview_refresh_full_refreshes', Value, 1);
+DELETE FROM o WHERE id=2;
+UPDATE o SET amount=100, cid=1 WHERE id=3;
+let $mview= vj; let $mview_select= $j; --source ../include/check.inc
+let $mview= va; let $mview_select= $a; --source ../include/check.inc
+SELECT * FROM vj ORDER BY id;
+SELECT * FROM va ORDER BY cid;
+let $after= query_get_value(SHOW STATUS LIKE 'Mview_refresh_full_refreshes', Value, 1);
+if ($after != $before)
+{
+  --die The views were refreshed
+}
+SHOW STATUS LIKE 'Mview_refresh_apply_errors';
+SHOW STATUS LIKE 'Mview_refresh_maintained_views';
+SHOW STATUS LIKE 'Mview_refresh_stale_view_list';
+DROP MATERIALIZED VIEW vj;
+DROP MATERIALIZED VIEW va;
+DROP TABLE o, c;

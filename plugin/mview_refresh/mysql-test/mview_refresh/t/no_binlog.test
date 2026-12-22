@@ -1,0 +1,10 @@
+--echo #
+--echo # The MVIEW_REFRESH plugin loads without the binary log and says why it
+--echo # does nothing
+--echo #
+call mtr.add_suppression("MVIEW_REFRESH");
+SELECT @@global.log_bin;
+SELECT PLUGIN_NAME, PLUGIN_STATUS FROM information_schema.plugins WHERE PLUGIN_NAME = 'MVIEW_REFRESH';
+--let $mview_state = disabled: the binary log is not enabled (--log-bin)
+--source ../include/state.inc
+SELECT VARIABLE_VALUE FROM information_schema.global_status WHERE VARIABLE_NAME = 'Mview_refresh_state';

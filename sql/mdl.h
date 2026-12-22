@@ -902,7 +902,10 @@ public:
 
   /** @pre Only valid if we started waiting for lock. */
   inline uint get_deadlock_weight() const
-  { return m_waiting_for->get_deadlock_weight() + m_deadlock_overweight; }
+  {
+    return m_is_preferred_victim ? 0 :
+           m_waiting_for->get_deadlock_weight() + m_deadlock_overweight;
+  }
   void inc_deadlock_overweight() { m_deadlock_overweight++; }
   /**
     Post signal to the context (and wake it up if necessary).
@@ -914,6 +917,13 @@ public:
   */
   void init(THD *arg) { m_owner= arg; reset(); }
   void reset() { m_deadlock_overweight= 0; }
+
+  /**
+    Choose this context as the victim of its deadlocks: for a thread that
+    repeats its work in the background, while users would get an error.
+    To be set while the context does not wait.
+  */
+  void set_preferred_victim() { m_is_preferred_victim= true; }
 
   void set_needs_thr_lock_abort(bool needs_thr_lock_abort)
   {
@@ -1023,6 +1033,8 @@ private:
   MDL_wait_for_subgraph *m_waiting_for;
   LF_PINS *m_pins;
   uint m_deadlock_overweight;
+  /** The weight in a deadlock is always 0 */
+  bool m_is_preferred_victim= false;
 private:
   MDL_ticket *find_ticket(MDL_request *mdl_req,
                           enum_mdl_duration *duration);

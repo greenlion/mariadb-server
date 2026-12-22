@@ -1,0 +1,38 @@
+CREATE TABLE c (id INT PRIMARY KEY, name VARCHAR(20)) ENGINE=InnoDB;
+CREATE TABLE o (id INT PRIMARY KEY, cid INT, amount DECIMAL(10,2)) ENGINE=InnoDB;
+INSERT INTO c VALUES (1,'a'),(2,'b');
+INSERT INTO o VALUES (1,1,10),(2,1,20),(3,2,5);
+CREATE MATERIALIZED VIEW vj ENGINE=InnoDB REFRESH SYNCHRONOUS AS SELECT o.id, c.name, o.amount FROM o JOIN c ON c.id = o.cid;
+CREATE MATERIALIZED VIEW va ENGINE=InnoDB REFRESH SYNCHRONOUS AS SELECT cid, COUNT(*) AS n, SUM(amount) AS s, MIN(amount) AS lo, MAX(amount) AS hi, AVG(amount) AS av FROM o GROUP BY cid;
+INSERT INTO o VALUES (4,2,7.5),(5,3,1);
+UPDATE c SET name='bb' WHERE id=2;
+INSERT INTO c VALUES (3,'c');
+vj: 5 rows, 0 missing, 0 extra
+va: 3 rows, 0 missing, 0 extra
+DELETE FROM o WHERE id=2;
+UPDATE o SET amount=100, cid=1 WHERE id=3;
+vj: 4 rows, 0 missing, 0 extra
+va: 3 rows, 0 missing, 0 extra
+SELECT * FROM vj ORDER BY id;
+id	name	amount
+1	a	10.00
+3	a	100.00
+4	bb	7.50
+5	c	1.00
+SELECT * FROM va ORDER BY cid;
+cid	n	s	lo	hi	av
+1	2	110.00	10.00	100.00	55.000000
+2	1	7.50	7.50	7.50	7.500000
+3	1	1.00	1.00	1.00	1.000000
+SHOW STATUS LIKE 'Mview_refresh_apply_errors';
+Variable_name	Value
+Mview_refresh_apply_errors	0
+SHOW STATUS LIKE 'Mview_refresh_maintained_views';
+Variable_name	Value
+Mview_refresh_maintained_views	2
+SHOW STATUS LIKE 'Mview_refresh_stale_view_list';
+Variable_name	Value
+Mview_refresh_stale_view_list	
+DROP MATERIALIZED VIEW vj;
+DROP MATERIALIZED VIEW va;
+DROP TABLE o, c;

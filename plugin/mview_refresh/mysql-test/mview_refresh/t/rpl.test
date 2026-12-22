@@ -1,0 +1,58 @@
+--echo #
+--echo # A replica maintains its views from its own binary log: that needs
+--echo # log_slave_updates
+--echo #
+--source include/have_innodb.inc
+--source include/have_binlog_format_row.inc
+--source include/master-slave.inc
+call mtr.add_suppression("MVIEW_REFRESH");
+--connection slave
+call mtr.add_suppression("MVIEW_REFRESH");
+--connection master
+CREATE TABLE t (id INT PRIMARY KEY, g INT, v INT) ENGINE=InnoDB;
+INSERT INTO t VALUES (1, 1, 1), (2, 1, 2), (3, 2, 3);
+--let $sel_v= SELECT id, g, v FROM t
+--let $sel_a= SELECT g, COUNT(*) AS n, SUM(v) AS s FROM t GROUP BY g
+eval CREATE MATERIALIZED VIEW v ENGINE=InnoDB REFRESH SYNCHRONOUS AS $sel_v;
+eval CREATE MATERIALIZED VIEW a ENGINE=InnoDB REFRESH SYNCHRONOUS AS $sel_a;
+INSERT INTO t VALUES (4, 2, 4);
+UPDATE t SET v = v + 1;
+--let $mview= v
+--let $mview_select= $sel_v
+--source ../include/check.inc
+--let $mview= a
+--let $mview_select= $sel_a
+--source ../include/check.inc
+--sync_slave_with_master
+SELECT @@global.log_slave_updates;
+if (`SELECT @@global.log_slave_updates`)
+{
+  --die The replica must be without log_slave_updates
+}
+--let $mview_state= disabled: this server is a replica without --log-slave-updates: the changes of the primary are not in its binary log
+--source ../include/state.inc
+SHOW GLOBAL STATUS LIKE 'Mview_refresh_state';
+--echo # the statement of the user works, and refreshes the view of the replica
+REFRESH MATERIALIZED VIEW v;
+SELECT * FROM v ORDER BY id;
+--echo # with log_slave_updates the daemon maintains them
+--let $rpl_server_number= 2
+--let $rpl_server_parameters= --log-slave-updates
+--source include/rpl_restart_server.inc
+--connection slave
+SELECT @@global.log_slave_updates;
+--source include/start_slave.inc
+--connection master
+INSERT INTO t VALUES (5, 3, 5);
+DELETE FROM t WHERE id = 1;
+--sync_slave_with_master
+--let $mview= v
+--let $mview_select= $sel_v
+--source ../include/check.inc
+--let $mview= a
+--let $mview_select= $sel_a
+--source ../include/check.inc
+--connection master
+DROP MATERIALIZED VIEW v, a;
+DROP TABLE t;
+--source include/rpl_end.inc

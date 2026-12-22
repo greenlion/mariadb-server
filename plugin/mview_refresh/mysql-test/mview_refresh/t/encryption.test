@@ -1,0 +1,40 @@
+--source include/have_sequence.inc
+--source include/have_innodb.inc
+--source include/have_binlog_format_row.inc
+call mtr.add_suppression("MVIEW_REFRESH");
+
+--echo #
+--echo # An encrypted binary log
+--echo #
+CREATE TABLE t (id INT PRIMARY KEY, g INT, v VARCHAR(100)) ENGINE=InnoDB;
+--let $sel_v= SELECT id, g, v FROM t
+--let $sel_a= SELECT g, COUNT(*) AS n, MAX(v) AS m FROM t GROUP BY g
+SELECT @@global.encrypt_binlog;
+eval CREATE MATERIALIZED VIEW v ENGINE=InnoDB AS $sel_v;
+eval CREATE MATERIALIZED VIEW a ENGINE=InnoDB AS $sel_a;
+INSERT INTO t SELECT seq, seq MOD 3, CONCAT('secret', seq) FROM seq_1_to_100;
+--let $mview= v
+--let $mview_select= $sel_v
+--source ../include/check.inc
+--let $mview= a
+--let $mview_select= $sel_a
+--source ../include/check.inc
+FLUSH BINARY LOGS;
+UPDATE t SET g = 7 WHERE id < 20;
+--let $mview= v
+--let $mview_select= $sel_v
+--source ../include/check.inc
+--let $mview= a
+--let $mview_select= $sel_a
+--source ../include/check.inc
+--source include/restart_mysqld.inc
+DELETE FROM t WHERE id > 90;
+--let $mview= v
+--let $mview_select= $sel_v
+--source ../include/check.inc
+--let $mview= a
+--let $mview_select= $sel_a
+--source ../include/check.inc
+SHOW GLOBAL STATUS LIKE 'Mview_refresh_full_refreshes';
+DROP MATERIALIZED VIEW v, a;
+DROP TABLE t;

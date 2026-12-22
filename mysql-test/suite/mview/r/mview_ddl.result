@@ -25,7 +25,7 @@ CREATE FUNCTION f1(x INT) RETURNS INT DETERMINISTIC RETURN x + 1;
 #
 CREATE MATERIALIZED VIEW mv1 AS SELECT id, a FROM t1;
 Warnings:
-Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views automatically yet; use REFRESH MATERIALIZED VIEW
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the binary log is not enabled (--log-bin)
 # The default is the default engine and REFRESH SYNCHRONOUS
 SHOW CREATE MATERIALIZED VIEW mv1;
 Materialized View	Create Materialized View
@@ -42,7 +42,7 @@ AS SELECT id, name FROM t1 WHERE a > 10;
 CREATE MATERIALIZED VIEW mv3 ENGINE=Aria REFRESH SYNCHRONOUS
 AS SELECT t1.id, t2.b FROM t1 JOIN t2 ON t2.t1_id = t1.id;
 Warnings:
-Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views automatically yet; use REFRESH MATERIALIZED VIEW
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the binary log is not enabled (--log-bin)
 CREATE MATERIALIZED VIEW mv4 REFRESH MANUAL AS SELECT id FROM t1;
 SHOW CREATE MATERIALIZED VIEW mv2;
 Materialized View	Create Materialized View
@@ -84,11 +84,11 @@ mv4	BASE TABLE	MyISAM
 SET default_storage_engine = Aria;
 CREATE MATERIALIZED VIEW mv5 AS SELECT id, name FROM t1;
 Warnings:
-Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views automatically yet; use REFRESH MATERIALIZED VIEW
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the binary log is not enabled (--log-bin)
 SET default_storage_engine = DEFAULT;
 CREATE MATERIALIZED VIEW mv6 AS SELECT id, name FROM t1;
 Warnings:
-Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views automatically yet; use REFRESH MATERIALIZED VIEW
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the binary log is not enabled (--log-bin)
 SELECT TABLE_NAME, ENGINE FROM INFORMATION_SCHEMA.TABLES
 WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME IN ('mv5', 'mv6') ORDER BY TABLE_NAME;
 TABLE_NAME	ENGINE
@@ -155,7 +155,7 @@ Materialized View	Create Materialized View
 mv1	CREATE MATERIALIZED VIEW `mv1` (`id`, `a`) ENGINE=MyISAM REFRESH MANUAL AS select `test`.`t1`.`id` AS `id`,`test`.`t1`.`a` AS `a` from `test`.`t1`
 ALTER MATERIALIZED VIEW test.mv1 REFRESH SYNCHRONOUS;
 Warnings:
-Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views automatically yet; use REFRESH MATERIALIZED VIEW
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the binary log is not enabled (--log-bin)
 SHOW CREATE MATERIALIZED VIEW mv1;
 Materialized View	Create Materialized View
 mv1	CREATE MATERIALIZED VIEW `mv1` (`id`, `a`) ENGINE=MyISAM REFRESH SYNCHRONOUS AS select `test`.`t1`.`id` AS `id`,`test`.`t1`.`a` AS `a` from `test`.`t1`
@@ -256,14 +256,14 @@ ERROR HY000: Table 'mysql.help_topic' cannot be used in a materialized view: it 
 # Tables without a PRIMARY KEY: another row key
 CREATE MATERIALIZED VIEW mv7 AS SELECT id FROM nopk;
 Warnings:
-Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views automatically yet; use REFRESH MATERIALIZED VIEW
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the binary log is not enabled (--log-bin)
 CREATE MATERIALIZED VIEW mv8 AS SELECT id FROM uniq;
 Warnings:
-Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views automatically yet; use REFRESH MATERIALIZED VIEW
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the binary log is not enabled (--log-bin)
 CREATE MATERIALIZED VIEW mv9 AS
 SELECT t1.id, nopk.a FROM t1 LEFT JOIN nopk ON nopk.id = t1.id;
 Warnings:
-Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views automatically yet; use REFRESH MATERIALIZED VIEW
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the binary log is not enabled (--log-bin)
 DROP MATERIALIZED VIEW mv7, mv8, mv9;
 CREATE MATERIALIZED VIEW mv7 AS SELECT id FROM no_such_table;
 ERROR 42S02: Table 'test.no_such_table' doesn't exist
@@ -294,7 +294,7 @@ Tables_in_test (mv7%)
 # An expression without a name gets one
 CREATE MATERIALIZED VIEW mv7 AS SELECT id, '' FROM t1;
 Warnings:
-Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views automatically yet; use REFRESH MATERIALIZED VIEW
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the binary log is not enabled (--log-bin)
 SHOW CREATE MATERIALIZED VIEW mv7;
 Materialized View	Create Materialized View
 mv7	CREATE MATERIALIZED VIEW `mv7` (`id`, `Name_exp_2`) ENGINE=MyISAM REFRESH SYNCHRONOUS AS select `test`.`t1`.`id` AS `id`,'' AS `Name_exp_2` from `test`.`t1`
@@ -573,7 +573,7 @@ REFRESH MATERIALIZED VIEW mvdb.mv8;
 REFRESH MATERIALIZED VIEW mvdb.mv9;
 ALTER MATERIALIZED VIEW mvdb.mv8 REFRESH SYNCHRONOUS;
 Warnings:
-Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views automatically yet; use REFRESH MATERIALIZED VIEW
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the binary log is not enabled (--log-bin)
 DROP MATERIALIZED VIEW mvdb.mv8, mvdb.mv9;
 connection default;
 disconnect con_mv;
@@ -587,11 +587,11 @@ CREATE TABLE mvdb.t (id INT PRIMARY KEY, g INT);
 INSERT INTO mvdb.t VALUES (1, 1), (2, 1);
 CREATE MATERIALIZED VIEW mvdb.mv_j AS SELECT id FROM mvdb.t;
 Warnings:
-Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views automatically yet; use REFRESH MATERIALIZED VIEW
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the binary log is not enabled (--log-bin)
 CREATE MATERIALIZED VIEW mvdb.mv_a ENGINE=Aria AS
 SELECT g, COUNT(*) AS c FROM mvdb.t GROUP BY g;
 Warnings:
-Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views automatically yet; use REFRESH MATERIALIZED VIEW
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the binary log is not enabled (--log-bin)
 USE mvdb;
 SHOW TABLES;
 Tables_in_mvdb

@@ -1,0 +1,7 @@
+--echo #
+--echo # SYNCHRONOUS materialized views in InnoDB of tables in MyISAM
+--echo #
+--source include/have_innodb.inc
+--let $view_engine= InnoDB
+--let $base_engine= MyISAM
+--source ../include/agg.inc
