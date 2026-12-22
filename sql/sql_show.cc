@@ -22,6 +22,7 @@
 #include "unireg.h"
 #include "sql_acl.h"                        // fill_schema_*_privileges
 #include "sql_select.h"                         // For select_describe
+#include "sql_mview.h"
 #include "sql_base.h"                       // close_tables_for_reopen
 #include "create_options.h"
 #include "sql_show.h"
@@ -1232,7 +1233,9 @@ mysqld_show_create_get_fields(THD *thd, TABLE_LIST *table_list,
       Temporary tables should be opened for SHOW CREATE TABLE, but not
       for SHOW CREATE VIEW.
     */
-    if (thd->open_temporary_tables(table_list))
+    if (lex->show_create_mview)
+      table_list->open_type= OT_BASE_ONLY;
+    else if (thd->open_temporary_tables(table_list))
       goto exit;
 
     /*
@@ -1283,6 +1286,14 @@ mysqld_show_create_get_fields(THD *thd, TABLE_LIST *table_list,
              table_list->db.str, table_list->table_name.str, "VIEW");
     goto exit;
   }
+  else if (lex->show_create_mview &&
+           (!table_list->table ||
+            table_list->table->s->mview_kind != MVIEW_VIEW_TABLE))
+  {
+    my_error(ER_MVIEW_NOT_A_MVIEW, MYF(0),
+             table_list->db.str, table_list->table_name.str);
+    goto exit;
+  }
   else if (lex->table_type == TABLE_TYPE_SEQUENCE &&
            (!table_list->table ||
             table_list->table->s->table_type != TABLE_TYPE_SEQUENCE))
@@ -1299,6 +1310,8 @@ mysqld_show_create_get_fields(THD *thd, TABLE_LIST *table_list,
 
   if ((table_list->view ?
        show_create_view(thd, table_list, buffer) :
+       lex->show_create_mview ?
+       mview_show_create(thd, table_list->table->s, buffer) :
        lex->table_type == TABLE_TYPE_SEQUENCE ?
        show_create_sequence(thd, table_list, buffer) :
        show_create_table(thd, table_list, buffer, NULL, WITHOUT_DB_NAME)))
@@ -1325,11 +1338,15 @@ mysqld_show_create_get_fields(THD *thd, TABLE_LIST *table_list,
   else
   {
     field_list->push_back(new (mem_root)
-                         Item_empty_string(thd, "Table", NAME_CHAR_LEN),
+                         Item_empty_string(thd, lex->show_create_mview ?
+                                           "Materialized View" : "Table",
+                                           NAME_CHAR_LEN),
                          mem_root);
     // 1024 is for not to confuse old clients
     field_list->push_back(new (mem_root)
-                         Item_empty_string(thd, "Create Table",
+                         Item_empty_string(thd, lex->show_create_mview ?
+                                           "Create Materialized View" :
+                                           "Create Table",
                                            MY_MAX(buffer->length(),1024)),
                          mem_root);
   }

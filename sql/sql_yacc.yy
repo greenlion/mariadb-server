@@ -1014,7 +1014,9 @@ bool my_yyoverflow(short **a, YYSTYPE **b, size_t *yystacksize);
 %token  <kwd>  MASTER_SSL_CRLPATH_SYM
 %token  <kwd>  MASTER_SSL_KEY_SYM
 %token  <kwd>  MASTER_SSL_SYM
+%token  <kwd>  MANUAL_SYM
 %token  <kwd>  MASTER_SYM
+%token  <kwd>  MATERIALIZED_SYM
 %token  <kwd>  MASTER_USER_SYM
 %token  <kwd>  MASTER_USE_GTID_SYM
 %token  <kwd>  MASTER_HEARTBEAT_PERIOD_SYM
@@ -1108,6 +1110,7 @@ bool my_yyoverflow(short **a, YYSTYPE **b, size_t *yystacksize);
 %token  <kwd>  REBUILD_SYM
 %token  <kwd>  RECOVER_SYM
 %token  <kwd>  REDUNDANT_SYM
+%token  <kwd>  REFRESH_SYM
 %token  <kwd>  RELAY
 %token  <kwd>  RELAYLOG_SYM
 %token  <kwd>  RELAY_LOG_FILE_SYM
@@ -1190,6 +1193,7 @@ bool my_yyoverflow(short **a, YYSTYPE **b, size_t *yystacksize);
 %token  <kwd>  SUSPEND_SYM
 %token  <kwd>  SWAPS_SYM
 %token  <kwd>  SWITCHES_SYM
+%token  <kwd>  SYNCHRONOUS_SYM
 %token  <kwd>  SYSTEM                        /* SQL-2011-R */
 %token  <kwd>  SYSTEM_TIME_SYM               /* SQL-2011-R */
 %token  <kwd>  TABLES
@@ -1395,6 +1399,9 @@ bool my_yyoverflow(short **a, YYSTYPE **b, size_t *yystacksize);
 %left   TEXT_STRING '(' ')' VALUE_SYM VERSIONING_SYM BODY_MARIADB_SYM OF_SYM
 %left EMPTY_FROM_CLAUSE
 %right INTO
+
+%type <num> opt_mview_refresh mview_refresh_mode
+%type <lex_str> opt_mview_engine
 
 %type <lex_comment>
         HINT_COMMENT opt_hint_comment
@@ -1900,7 +1907,7 @@ rule:
         do drop drop_routine insert replace insert_start stmt_end
         insert_values update delete truncate rename compound_statement
         show describe load alter optimize keycache preload flush
-        reset purge begin_stmt_mariadb commit rollback savepoint release
+        reset purge begin_stmt_mariadb commit rollback savepoint refresh release
         slave master_def master_defs master_file_def slave_until_opts 
         slave_until_file_def repair analyze opt_with_admin opt_with_admin_option
         analyze_table_list analyze_table_elem_spec
@@ -2256,6 +2263,7 @@ verb_clause:
         | prepare
         | purge
         | raise_stmt_oracle
+        | refresh
         | release
         | rename
         | repair
@@ -2941,6 +2949,24 @@ create:
           view_list_opt AS view_select
           {
             Lex->pop_select(); //main select
+          }
+        | create_or_replace definer_opt opt_view_suid MATERIALIZED_SYM VIEW_SYM
+          opt_if_not_exists table_ident
+          {
+            if (Lex->create_mview_start($1, $3))
+              MYSQL_YYABORT;
+            if (Lex->main_select_push())
+              MYSQL_YYABORT;
+            Lex->inc_select_stack_outer_barrier();
+            if (Lex->add_create_view(thd, $1 | $6, DTYPE_ALGORITHM_UNDEFINED,
+                                     $3, $7))
+              MYSQL_YYABORT;
+          }
+          view_list_opt opt_mview_engine opt_mview_refresh AS view_select
+          {
+            Lex->pop_select(); //main select
+            if (Lex->create_mview_finalize(thd, $10, $11))
+              MYSQL_YYABORT;
           }
         | create_or_replace definer_opt TRIGGER_SYM
           {
@@ -7811,6 +7837,16 @@ alter:
               MYSQL_YYABORT;
           }
           view_list_opt AS view_select stmt_end {}
+        | ALTER MATERIALIZED_SYM VIEW_SYM table_ident
+          REFRESH_SYM mview_refresh_mode
+          {
+            if (Lex->alter_mview(thd, $4, $6))
+              MYSQL_YYABORT;
+          }
+        | ALTER MATERIALIZED_SYM VIEW_SYM table_ident AS
+          {
+            my_yyabort_error((ER_MVIEW_ALTER_DEFINITION, MYF(0)));
+          }
         | ALTER definer_opt remember_name EVENT_SYM sp_name
           {
             if (Lex->main_select_push())
@@ -14224,6 +14260,15 @@ drop:
           }
           table_list opt_restrict
           {}
+        | DROP MATERIALIZED_SYM VIEW_SYM opt_if_exists
+          {
+            if (Lex->drop_mview(thd, $4))
+              MYSQL_YYABORT;
+            YYPS->m_lock_type= TL_UNLOCK;
+            YYPS->m_mdl_type= MDL_EXCLUSIVE;
+          }
+          table_list opt_restrict
+          {}
         | DROP EVENT_SYM opt_if_exists sp_name
           {
             Lex->spname= $4;
@@ -15297,6 +15342,14 @@ show_param:
             if (!lex->first_select_lex()->add_table_to_list(thd, $3, NULL, 0))
               MYSQL_YYABORT;
             lex->table_type= TABLE_TYPE_VIEW;
+          }
+        | CREATE MATERIALIZED_SYM VIEW_SYM table_ident
+          {
+            LEX *lex= Lex;
+            lex->sql_command = SQLCOM_SHOW_CREATE;
+            if (!lex->first_select_lex()->add_table_to_list(thd, $4, NULL, 0))
+              MYSQL_YYABORT;
+            lex->show_create_mview= true;
           }
         | CREATE SEQUENCE_SYM table_ident
           {
@@ -17126,6 +17179,7 @@ keyword_sp_var_not_label:
         | PORT_SYM
         | PRECEDING_SYM
         | PREPARE_SYM
+        | REFRESH_SYM
         | REMOVE_SYM
         | RESET_SYM
         | SECURITY_SYM
@@ -17392,7 +17446,9 @@ keyword_func_sp_var_and_label:
         | LOG_SYM
         | LOGS_SYM
         | MAX_ROWS
+        | MANUAL_SYM
         | MASTER_SYM
+        | MATERIALIZED_SYM
         | MASTER_HEARTBEAT_PERIOD_SYM
         | MASTER_DEMOTE_TO_SLAVE_SYM
         | MASTER_GTID_POS_SYM
@@ -17540,6 +17596,7 @@ keyword_func_sp_var_and_label:
         | SUSPEND_SYM
         | SWAPS_SYM
         | SWITCHES_SYM
+        | SYNCHRONOUS_SYM
         | SYSTEM
         | SYSTEM_TIME_SYM
         | TABLE_NAME_SYM
@@ -19356,6 +19413,29 @@ opt_view_suid:
 view_suid:
           SQL_SYM SECURITY_SYM DEFINER_SYM { $$= VIEW_SUID_DEFINER; }
         | SQL_SYM SECURITY_SYM INVOKER_SYM { $$= VIEW_SUID_INVOKER; }
+        ;
+
+opt_mview_engine:
+          /* empty */                   { $$= null_clex_str; }
+        | ENGINE_SYM opt_equal ident_or_text { $$= $3; }
+        ;
+
+opt_mview_refresh:
+          /* empty */                   { $$= 1; }
+        | REFRESH_SYM mview_refresh_mode { $$= $2; }
+        ;
+
+mview_refresh_mode:
+          MANUAL_SYM                    { $$= 0; }
+        | SYNCHRONOUS_SYM               { $$= 1; }
+        ;
+
+refresh:
+          REFRESH_SYM MATERIALIZED_SYM VIEW_SYM table_ident
+          {
+            if (Lex->refresh_mview(thd, $4))
+              MYSQL_YYABORT;
+          }
         ;
 
 view_list_opt:

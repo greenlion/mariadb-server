@@ -20,6 +20,7 @@
 #include "sql_priv.h"
 #include "unireg.h"
 #include "sql_view.h"
+#include "sql_mview.h"
 #include "sql_base.h"          // find_table_in_global_list, lock_table_names
 #include "sql_parse.h"         // sql_parse
 #include "sql_cache.h"         // query_cache_*
@@ -2020,6 +2021,12 @@ bool mysql_drop_view(THD *thd, TABLE_LIST *views, enum_drop_mode drop_mode)
   if (unlikely(lock_table_names(thd, views, 0,
                                 thd->variables.lock_wait_timeout, 0)))
     DBUG_RETURN(TRUE);
+
+  for (view= views; view; view= view->next_local)
+  {
+    if (mview_check_table_drop(thd, view->db, view->table_name))
+      DBUG_RETURN(TRUE);
+  }
 
   for (view= views; view; view= view->next_local)
   {

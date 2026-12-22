@@ -28,6 +28,7 @@
 #include "sql_table.h"                         // write_bin_log
 #include "sql_view.h"             // mysql_frm_type, mysql_rename_view
 #include "sql_trigger.h"
+#include "sql_mview.h"
 #include "sql_base.h"   // tdc_remove_table, lock_table_names,
 #include "sql_handler.h"                        // mysql_ha_rm_tables
 #include "sql_statistics.h"
@@ -314,6 +315,10 @@ check_rename(THD *thd, rename_param *param,
     quick_rm_table(thd, 0, &ren_table->db, &param->old_alias, QRMT_FRM);
     DBUG_RETURN(-1);
   }
+
+  if (param->from_table_hton != view_pseudo_hton &&
+      mview_check_table_change(thd, ren_table->db, param->old_alias))
+    DBUG_RETURN(1);
 
   if (ha_table_exists(thd, &new_db, &param->new_alias, NULL, NULL, NULL,
                       (param->rename_flags & FN_TO_IS_TMP)))

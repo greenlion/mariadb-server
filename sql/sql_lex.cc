@@ -29,6 +29,7 @@
 #include "sp_head.h"
 #include "sp.h"
 #include "sp_instr.h"                          // class sp_instr, ...
+#include "sql_mview.h"
 #include "sql_select.h"
 #include "sql_cte.h"
 #include "sql_signal.h"
@@ -1367,6 +1368,7 @@ void LEX::start(THD *thd_arg)
 
   used_tables= 0;
   table_type= TABLE_TYPE_UNKNOWN;
+  show_create_mview= false;
   reset_slave_info.all= false;
   limit_rows_examined= 0;
   limit_rows_examined_cnt= ULONGLONG_MAX;
@@ -10785,6 +10787,73 @@ bool LEX::add_create_view(THD *thd, DDL_options_st ddl,
                                   : VIEW_CREATE_NEW, algorithm, suid))))
     return true;
   return create_or_alter_view_finalize(thd, table_ident);
+}
+
+
+bool LEX::create_mview_start(DDL_options_st ddl, enum_view_suid suid)
+{
+  const char *clause= ddl.or_replace() ? "OR REPLACE" :
+                      definer ? "DEFINER" :
+                      suid != VIEW_SUID_DEFAULT ? "SQL SECURITY" : NULL;
+  if (clause)
+  {
+    my_error(ER_MVIEW_UNSUPPORTED_CLAUSE, MYF(0), clause);
+    return true;
+  }
+  if (sphead)
+  {
+    /* The definition would depend on the variables of the program */
+    my_error(ER_SP_BADSTATEMENT, MYF(0), "CREATE MATERIALIZED VIEW");
+    return true;
+  }
+  return false;
+}
+
+
+bool LEX::create_mview_finalize(THD *thd, const LEX_CSTRING &engine,
+                                uint refresh_mode)
+{
+  if (create_view->check != VIEW_CHECK_NONE)
+  {
+    my_error(ER_MVIEW_UNSUPPORTED_CLAUSE, MYF(0), "WITH CHECK OPTION");
+    return true;
+  }
+  /* It was SQLCOM_CREATE_VIEW for the parser of the SELECT */
+  sql_command= SQLCOM_CREATE_MATERIALIZED_VIEW;
+  m_sql_cmd= new (thd->mem_root)
+               Sql_cmd_create_mview(engine, (Mview_refresh_mode) refresh_mode);
+  return m_sql_cmd == NULL;
+}
+
+
+bool LEX::refresh_mview(THD *thd, Table_ident *table_ident)
+{
+  sql_command= SQLCOM_REFRESH_MATERIALIZED_VIEW;
+  m_sql_cmd= new (thd->mem_root) Sql_cmd_refresh_mview();
+  return !m_sql_cmd ||
+         !first_select_lex()->add_table_to_list(thd, table_ident, NULL,
+                                                TL_OPTION_UPDATING, TL_UNLOCK,
+                                                MDL_EXCLUSIVE);
+}
+
+
+bool LEX::alter_mview(THD *thd, Table_ident *table_ident, uint refresh_mode)
+{
+  sql_command= SQLCOM_ALTER_MATERIALIZED_VIEW;
+  m_sql_cmd= new (thd->mem_root)
+               Sql_cmd_alter_mview((Mview_refresh_mode) refresh_mode);
+  return !m_sql_cmd ||
+         !first_select_lex()->add_table_to_list(thd, table_ident, NULL,
+                                                TL_OPTION_UPDATING, TL_UNLOCK,
+                                                MDL_EXCLUSIVE);
+}
+
+
+bool LEX::drop_mview(THD *thd, DDL_options_st ddl)
+{
+  set_command(SQLCOM_DROP_MATERIALIZED_VIEW, ddl);
+  m_sql_cmd= new (thd->mem_root) Sql_cmd_drop_mview();
+  return m_sql_cmd == NULL;
 }
 
 

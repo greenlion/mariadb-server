@@ -1,0 +1,87 @@
+#
+# SHOW CREATE MATERIALIZED VIEW
+#
+CREATE TABLE c (id INT PRIMARY KEY, name VARCHAR(20), region VARCHAR(10)) ENGINE=InnoDB;
+CREATE TABLE o (id INT PRIMARY KEY, c_id INT, amount INT) ENGINE=InnoDB;
+INSERT INTO c VALUES (1, 'ann', 'north'), (2, 'bob', 'south'), (3, 'cy', NULL);
+INSERT INTO o VALUES (10, 1, 15), (11, 1, 250), (12, 2, 99);
+CREATE VIEW plain_v AS SELECT id FROM c;
+CREATE MATERIALIZED VIEW mv_join ENGINE=InnoDB REFRESH MANUAL AS
+SELECT c.id AS cid, c.name, o.id AS oid, o.amount
+FROM c LEFT JOIN o ON o.c_id = c.id WHERE c.region IS NULL OR c.region <> 'east';
+CREATE MATERIALIZED VIEW mv_agg (region, orders, total) ENGINE=InnoDB AS
+SELECT c.region, COUNT(*), SUM(o.amount) FROM c JOIN o ON o.c_id = c.id GROUP BY c.region;
+Warnings:
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views automatically yet; use REFRESH MATERIALIZED VIEW
+CREATE MATERIALIZED VIEW mv_aria ENGINE=Aria REFRESH MANUAL AS SELECT id, amount FROM o;
+# the statement, with the engine and the refresh mode
+SHOW CREATE MATERIALIZED VIEW mv_join;
+Materialized View	Create Materialized View
+mv_join	CREATE MATERIALIZED VIEW `mv_join` (`cid`, `name`, `oid`, `amount`) ENGINE=InnoDB REFRESH MANUAL AS select `test`.`c`.`id` AS `cid`,`test`.`c`.`name` AS `name`,`test`.`o`.`id` AS `oid`,`test`.`o`.`amount` AS `amount` from (`test`.`c` left join `test`.`o` on(`test`.`o`.`c_id` = `test`.`c`.`id`)) where `test`.`c`.`region` is null or `test`.`c`.`region` <> 'east'
+SHOW CREATE MATERIALIZED VIEW mv_agg;
+Materialized View	Create Materialized View
+mv_agg	CREATE MATERIALIZED VIEW `mv_agg` (`region`, `orders`, `total`) ENGINE=InnoDB REFRESH SYNCHRONOUS AS select `test`.`c`.`region` AS `region`,count(0) AS `orders`,sum(`test`.`o`.`amount`) AS `total` from (`test`.`c` join `test`.`o` on(`test`.`o`.`c_id` = `test`.`c`.`id`)) group by `test`.`c`.`region`
+SHOW CREATE MATERIALIZED VIEW test.mv_aria;
+Materialized View	Create Materialized View
+mv_aria	CREATE MATERIALIZED VIEW `mv_aria` (`id`, `amount`) ENGINE=Aria REFRESH MANUAL AS select `test`.`o`.`id` AS `id`,`test`.`o`.`amount` AS `amount` from `test`.`o`
+# the refresh mode follows ALTER
+ALTER MATERIALIZED VIEW mv_join REFRESH SYNCHRONOUS;
+Warnings:
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views automatically yet; use REFRESH MATERIALIZED VIEW
+SHOW CREATE MATERIALIZED VIEW mv_join;
+Materialized View	Create Materialized View
+mv_join	CREATE MATERIALIZED VIEW `mv_join` (`cid`, `name`, `oid`, `amount`) ENGINE=InnoDB REFRESH SYNCHRONOUS AS select `test`.`c`.`id` AS `cid`,`test`.`c`.`name` AS `name`,`test`.`o`.`id` AS `oid`,`test`.`o`.`amount` AS `amount` from (`test`.`c` left join `test`.`o` on(`test`.`o`.`c_id` = `test`.`c`.`id`)) where `test`.`c`.`region` is null or `test`.`c`.`region` <> 'east'
+# SHOW CREATE VIEW and SHOW CREATE TABLE still work on it
+SHOW CREATE MATERIALIZED VIEW mv_join;
+Materialized View	Create Materialized View
+mv_join	#
+SHOW CREATE TABLE mv_join;
+Table	Create Table
+mv_join	#
+# only for materialized views
+SHOW CREATE MATERIALIZED VIEW plain_v;
+ERROR HY000: 'test.plain_v' is not a materialized view
+SHOW CREATE MATERIALIZED VIEW c;
+ERROR HY000: 'test.c' is not a materialized view
+SHOW CREATE MATERIALIZED VIEW no_such;
+ERROR 42S02: Table 'test.no_such' doesn't exist
+SHOW CREATE VIEW plain_v;
+View	Create View	character_set_client	collation_connection
+plain_v	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `plain_v` AS select `c`.`id` AS `id` from `c`	latin1	latin1_swedish_ci
+# the statement creates the same view again
+SELECT * FROM mv_agg ORDER BY region;
+region	orders	total
+north	2	265
+south	1	99
+DROP MATERIALIZED VIEW mv_agg;
+Warnings:
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views automatically yet; use REFRESH MATERIALIZED VIEW
+SELECT * FROM mv_agg ORDER BY region;
+region	orders	total
+north	2	265
+south	1	99
+SHOW CREATE MATERIALIZED VIEW mv_agg;
+Materialized View	Create Materialized View
+mv_agg	CREATE MATERIALIZED VIEW `mv_agg` (`region`, `orders`, `total`) ENGINE=InnoDB REFRESH SYNCHRONOUS AS select `test`.`c`.`region` AS `region`,count(0) AS `orders`,sum(`test`.`o`.`amount`) AS `total` from (`test`.`c` join `test`.`o` on(`test`.`o`.`c_id` = `test`.`c`.`id`)) group by `test`.`c`.`region`
+# materialized and view are still not reserved words
+CREATE TABLE materialized (view INT PRIMARY KEY, materialized INT);
+SHOW CREATE TABLE materialized;
+Table	Create Table
+materialized	CREATE TABLE `materialized` (
+  `view` int(11) NOT NULL,
+  `materialized` int(11) DEFAULT NULL,
+  PRIMARY KEY (`view`)
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+DROP TABLE materialized;
+# in a prepared statement
+PREPARE s FROM 'SHOW CREATE MATERIALIZED VIEW mv_aria';
+EXECUTE s;
+Materialized View	Create Materialized View
+mv_aria	CREATE MATERIALIZED VIEW `mv_aria` (`id`, `amount`) ENGINE=Aria REFRESH MANUAL AS select `test`.`o`.`id` AS `id`,`test`.`o`.`amount` AS `amount` from `test`.`o`
+EXECUTE s;
+Materialized View	Create Materialized View
+mv_aria	CREATE MATERIALIZED VIEW `mv_aria` (`id`, `amount`) ENGINE=Aria REFRESH MANUAL AS select `test`.`o`.`id` AS `id`,`test`.`o`.`amount` AS `amount` from `test`.`o`
+DEALLOCATE PREPARE s;
+DROP MATERIALIZED VIEW mv_join, mv_agg, mv_aria;
+DROP VIEW plain_v;
+DROP TABLE c, o;

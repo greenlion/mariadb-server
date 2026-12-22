@@ -1,0 +1,124 @@
+--echo #
+--echo # Materialized views: values that depend on the session, variance,
+--echo # concurrent statements, REFRESH that fails
+--echo #
+--source include/have_innodb.inc
+--source include/have_debug_sync.inc
+--source include/count_sessions.inc
+
+--echo # The rows are computed in UTC and read in the time zone of the session
+SET time_zone = '+05:00';
+CREATE TABLE ts (id INT PRIMARY KEY, t TIMESTAMP NULL, d DATETIME) ENGINE=InnoDB;
+INSERT INTO ts VALUES (1, '2026-01-01 03:00:00', '2026-01-01 03:00:00'),
+                      (2, NULL, NULL);
+CREATE MATERIALIZED VIEW mv_ts ENGINE=InnoDB REFRESH MANUAL AS
+  SELECT id, t, d FROM ts;
+SELECT * FROM mv_ts ORDER BY id;
+SET time_zone = '+00:00';
+SELECT * FROM mv_ts ORDER BY id;
+SELECT @@time_zone, @@autocommit, @@sql_log_bin;
+SET time_zone = DEFAULT;
+DROP MATERIALIZED VIEW mv_ts;
+DROP TABLE ts;
+
+--echo # The settings of the session do not matter to the contents
+CREATE TABLE q (id INT PRIMARY KEY, `we``ird "col` VARCHAR(20)) ENGINE=InnoDB
+  DEFAULT CHARSET=utf8mb4;
+INSERT INTO q VALUES (1, 'a\\b'), (2, 'it''s'), (3, 'plain');
+SET sql_mode = 'ANSI_QUOTES,NO_BACKSLASH_ESCAPES,PIPES_AS_CONCAT';
+SET sql_select_limit = 1;
+CREATE MATERIALIZED VIEW mv_q ENGINE=InnoDB REFRESH MANUAL AS
+  SELECT id, "we`ird ""col" || '\x' AS "a`b" FROM q WHERE id <> 3;
+SET sql_select_limit = DEFAULT;
+SELECT * FROM mv_q ORDER BY id;
+SHOW CREATE MATERIALIZED VIEW mv_q;
+SELECT @@sql_mode;
+SET sql_mode = DEFAULT;
+REFRESH MATERIALIZED VIEW mv_q;
+SELECT * FROM mv_q ORDER BY id;
+DROP MATERIALIZED VIEW mv_q;
+DROP TABLE q;
+
+--echo # Variance and standard deviation: from exact sums, or recomputed
+CREATE TABLE n (id INT PRIMARY KEY, g INT, i INT, dc DECIMAL(8,3), dbl DOUBLE)
+  ENGINE=InnoDB;
+INSERT INTO n VALUES (1,1,2,1.125,1e10),(2,1,4,2.250,1e10+1),(3,1,9,NULL,1e10+2),
+                     (4,2,7,5.500,3),(5,3,NULL,NULL,NULL);
+CREATE MATERIALIZED VIEW mv_n ENGINE=InnoDB REFRESH MANUAL AS
+  SELECT g, VAR_POP(i) AS vp, VAR_SAMP(i) AS vs, STDDEV_POP(dc) AS sp,
+         STDDEV_SAMP(dc) AS ss, VAR_POP(dbl) AS vd FROM n GROUP BY g;
+--echo # The types are those of CREATE TABLE ... SELECT, and so are the values
+CREATE TABLE ctas AS
+  SELECT g, VAR_POP(i) AS vp, VAR_SAMP(i) AS vs, STDDEV_POP(dc) AS sp,
+         STDDEV_SAMP(dc) AS ss, VAR_POP(dbl) AS vd FROM n GROUP BY g;
+SELECT * FROM ctas ORDER BY g;
+SELECT * FROM mv_n ORDER BY g;
+(SELECT * FROM mv_n EXCEPT SELECT * FROM ctas) UNION ALL
+(SELECT * FROM ctas EXCEPT SELECT * FROM mv_n);
+DROP TABLE ctas;
+DROP MATERIALIZED VIEW mv_n;
+DROP TABLE n;
+
+--echo # A REFRESH that fails keeps the rows of a transactional view
+CREATE TABLE b (id INT PRIMARY KEY, v BIGINT UNSIGNED) ENGINE=InnoDB;
+INSERT INTO b VALUES (1, 10), (2, 20);
+CREATE MATERIALIZED VIEW mv_b ENGINE=InnoDB REFRESH MANUAL AS
+  SELECT id, v + 1 AS w FROM b;
+CREATE MATERIALIZED VIEW mv_ba ENGINE=InnoDB REFRESH MANUAL AS
+  SELECT COUNT(*) AS c, MAX(v + 1) AS m FROM b;
+UPDATE b SET v = 18446744073709551615 WHERE id = 2;
+--error ER_DATA_OUT_OF_RANGE
+REFRESH MATERIALIZED VIEW mv_b;
+--error ER_DATA_OUT_OF_RANGE
+REFRESH MATERIALIZED VIEW mv_ba;
+SELECT * FROM mv_b ORDER BY id;
+SELECT * FROM mv_ba;
+SELECT @@autocommit, @@in_transaction;
+UPDATE b SET v = 30 WHERE id = 2;
+REFRESH MATERIALIZED VIEW mv_b;
+REFRESH MATERIALIZED VIEW mv_ba;
+SELECT * FROM mv_b ORDER BY id;
+SELECT * FROM mv_ba;
+DROP MATERIALIZED VIEW mv_ba;
+
+--echo # Writers of the base tables wait until the view is filled
+SET DEBUG_SYNC = 'mview_created_not_filled SIGNAL created WAIT_FOR go';
+--send CREATE MATERIALIZED VIEW mv_c ENGINE=InnoDB REFRESH MANUAL AS SELECT id, v FROM b
+connect (con1, localhost, root);
+SET DEBUG_SYNC = 'now WAIT_FOR created';
+SET lock_wait_timeout = 1;
+SELECT COUNT(*) FROM b;
+--error ER_LOCK_WAIT_TIMEOUT
+INSERT INTO b VALUES (3, 30);
+--echo # and nobody sees a view that is not filled
+--error ER_LOCK_WAIT_TIMEOUT
+SELECT COUNT(*) FROM mv_c;
+SET DEBUG_SYNC = 'now SIGNAL go';
+connection default;
+--reap
+SELECT * FROM mv_c ORDER BY id;
+connection con1;
+INSERT INTO b VALUES (3, 30);
+
+--echo # CREATE that is killed leaves nothing
+connection default;
+let $id = `SELECT CONNECTION_ID()`;
+SET DEBUG_SYNC = 'mview_created_not_filled SIGNAL created WAIT_FOR never';
+--send CREATE MATERIALIZED VIEW mv_k ENGINE=InnoDB REFRESH MANUAL AS SELECT COUNT(*) AS c FROM b
+connection con1;
+SET DEBUG_SYNC = 'now WAIT_FOR created';
+--disable_query_log
+eval KILL QUERY $id;
+--enable_query_log
+connection default;
+--error ER_QUERY_INTERRUPTED
+--reap
+SHOW TABLES LIKE 'mv_k%';
+SET DEBUG_SYNC = 'RESET';
+CREATE MATERIALIZED VIEW mv_k ENGINE=InnoDB REFRESH MANUAL AS SELECT COUNT(*) AS c FROM b;
+SELECT * FROM mv_k;
+disconnect con1;
+
+DROP MATERIALIZED VIEW mv_b, mv_c, mv_k;
+DROP TABLE b;
+--source include/wait_until_count_sessions.inc

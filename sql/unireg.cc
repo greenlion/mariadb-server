@@ -424,6 +424,16 @@ LEX_CUSTRING build_frm_image(THD *thd, const LEX_CSTRING &table,
   if (keys)
     extra2_size+= 1 + extra2_str_size(keys);
 
+  if (create_info->mview_def.str)
+  {
+    extra2_size+= 1 + extra2_str_size(create_info->mview_def.length);
+    if (create_info->mview_def.length > 0xFFFF || extra2_size > 0xFFFF)
+    {
+      my_error(ER_TABLE_DEFINITION_TOO_BIG, MYF(0), table.str);
+      DBUG_RETURN(frm);
+    }
+  }
+
   for (i= 0; i < keys; i++)
     if (key_info[i].algorithm == HA_KEY_ALG_LONG_HASH)
       e_unique_hash_extra_parts++;
@@ -543,6 +553,9 @@ LEX_CUSTRING build_frm_image(THD *thd, const LEX_CSTRING &table,
 
   if (keys)
     pos= extra2_write_index_properties(pos, key_info, keys);
+
+  if (create_info->mview_def.str)
+    pos= extra2_write(pos, EXTRA2_MVIEW, create_info->mview_def);
 
   int4store(pos, filepos); // end of the extra2 segment
   pos+= 4;

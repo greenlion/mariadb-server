@@ -1,0 +1,5 @@
+--echo #
+--echo # Join materialized views, stored in MyISAM
+--echo #
+--let $mv_engine = MyISAM
+--source suite/mview/include/mview_join_engine.inc

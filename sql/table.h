@@ -1052,6 +1052,13 @@ struct TABLE_SHARE
   /* For sequence tables, the current sequence state */
   SEQUENCE *sequence;
 
+  /*
+    For the tables of a materialized view: EXTRA2_MVIEW of the .frm file and
+    the Mview_table_kind in it. 0 for other tables.
+  */
+  LEX_CUSTRING mview_def;
+  uint8 mview_kind;
+
 #ifdef WITH_PARTITION_STORAGE_ENGINE
   /* filled in when reading from frm */
   bool auto_partitioned;

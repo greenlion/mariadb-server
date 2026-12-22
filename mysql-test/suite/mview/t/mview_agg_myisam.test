@@ -1,0 +1,6 @@
+--echo #
+--echo # Aggregate materialized views, stored in MyISAM
+--echo #
+--source include/have_log_bin.inc
+--let $mv_engine = MyISAM
+--source suite/mview/include/mview_agg_engine.inc

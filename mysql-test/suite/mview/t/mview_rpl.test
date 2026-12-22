@@ -1,0 +1,55 @@
+--echo #
+--echo # The statements of materialized views on a replica: the replica builds
+--echo # the views from its own tables
+--echo #
+--source include/have_innodb.inc
+--source include/have_binlog_format_mixed_or_row.inc
+--source include/master-slave.inc
+
+CREATE TABLE t1 (id INT PRIMARY KEY, g INT, v INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30);
+CREATE MATERIALIZED VIEW mv_j ENGINE=InnoDB REFRESH MANUAL AS
+  SELECT id, v FROM t1 WHERE g = 1;
+CREATE MATERIALIZED VIEW mv_w ENGINE=Aria REFRESH MANUAL AS
+  SELECT id, v FROM t1;
+CREATE MATERIALIZED VIEW mv_a ENGINE=InnoDB REFRESH MANUAL AS
+  SELECT g, SUM(v) AS s, COUNT(*) AS c FROM t1 GROUP BY g;
+CREATE MATERIALIZED VIEW mv_aw ENGINE=Aria REFRESH MANUAL AS
+  SELECT COUNT(*) AS c, MAX(v) AS m FROM t1;
+--sync_slave_with_master
+SELECT * FROM mv_j ORDER BY id;
+SELECT * FROM mv_w ORDER BY id;
+SELECT * FROM mv_a ORDER BY g;
+SELECT * FROM mv_aw;
+SHOW CREATE MATERIALIZED VIEW mv_a;
+--error ER_MVIEW_IS_READ_ONLY
+DELETE FROM mv_j;
+
+--connection master
+INSERT INTO t1 VALUES (4, 2, 40);
+REFRESH MATERIALIZED VIEW mv_j;
+REFRESH MATERIALIZED VIEW mv_w;
+REFRESH MATERIALIZED VIEW mv_a;
+REFRESH MATERIALIZED VIEW mv_aw;
+ALTER MATERIALIZED VIEW mv_w REFRESH SYNCHRONOUS;
+DROP MATERIALIZED VIEW mv_j;
+--sync_slave_with_master
+SELECT * FROM mv_w ORDER BY id;
+SELECT * FROM mv_a ORDER BY g;
+SELECT * FROM mv_aw;
+SHOW CREATE MATERIALIZED VIEW mv_w;
+SHOW TABLES;
+--echo # The replica recorded the GTID of every statement
+--connection master
+--let $gtid= `SELECT @@global.gtid_binlog_pos`
+--connection slave
+--disable_query_log
+eval SELECT @@global.gtid_slave_pos = '$gtid' AS same_position;
+--enable_query_log
+
+--connection master
+DROP MATERIALIZED VIEW mv_w, mv_a, mv_aw;
+DROP TABLE t1;
+--sync_slave_with_master
+SHOW TABLES;
+--source include/rpl_end.inc

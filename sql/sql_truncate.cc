@@ -18,6 +18,7 @@
 #include "debug_sync.h"  // DEBUG_SYNC
 #include "table.h"       // TABLE, FOREIGN_KEY_INFO
 #include "sql_class.h"   // THD
+#include "sql_mview.h"
 #include "sql_base.h"    // open_and_lock_tables
 #include "sql_table.h"   // write_bin_log
 #include "datadict.h"    // dd_recreate_table()
@@ -512,6 +513,9 @@ bool Sql_cmd_truncate_table::truncate_table(THD *thd, TABLE_LIST *table_ref)
     */
 
     if (thd->killed)
+      DBUG_RETURN(TRUE);
+
+    if (mview_check_table_change(thd, table_ref->db, table_ref->table_name))
       DBUG_RETURN(TRUE);
 
     if (hton_can_recreate)

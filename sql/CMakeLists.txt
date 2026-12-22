@@ -139,7 +139,7 @@ SET (SQL_SOURCE
                sql_statistics.cc sql_string.cc lex_string.h
                sql_table.cc sql_test.cc sql_trigger.cc sql_udf.cc sql_union.cc
                ddl_log.cc ddl_log.h
-               sql_update.cc sql_view.cc strfunc.cc table.cc thr_malloc.cc
+               sql_update.cc sql_view.cc sql_mview.cc strfunc.cc table.cc thr_malloc.cc
                sql_time.cc tztime.cc unireg.cc item_xmlfunc.cc
                uniques.cc
                rpl_tblmap.cc sql_binlog.cc event_scheduler.cc

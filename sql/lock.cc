@@ -75,6 +75,7 @@
 #include "sql_priv.h"
 #include "debug_sync.h"
 #include "lock.h"
+#include "sql_mview.h"
 #include "sql_base.h"                       // close_tables_for_reopen
 #include "sql_parse.h"                     // is_log_table_write_query
 #include "sql_handler.h"
@@ -181,6 +182,21 @@ lock_tables_check(THD *thd, TABLE **tables, uint count, uint flags)
         my_error(ER_OPEN_AS_READONLY, MYF(0), t->alias.c_ptr_safe());
         DBUG_RETURN(1);
       }
+
+      /*
+        The tables of materialized views are written by the statements for
+        materialized views only. SELECT ... FOR UPDATE and the maintenance
+        of the storage take a write lock too, but change no rows (unless
+        the lock is for a stored function or a trigger of the statement).
+      */
+      if (unlikely(t->s->mview_kind) &&
+          !((thd->lex->sql_command == SQLCOM_SELECT ||
+             thd->lex->sql_command == SQLCOM_REPAIR ||
+             thd->lex->sql_command == SQLCOM_OPTIMIZE) &&
+            t->pos_in_table_list &&
+            !t->pos_in_table_list->prelocking_placeholder) &&
+          mview_check_table_change(thd, t->s))
+        DBUG_RETURN(1);
     }
 
     /*

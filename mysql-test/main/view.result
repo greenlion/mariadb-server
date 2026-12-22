@@ -4917,8 +4917,12 @@ drop view v2,v1;
 drop table t1;
 show status like '%view%';
 Variable_name	Value
+Com_alter_materialized_view	0
+Com_create_materialized_view	0
 Com_create_view	2
+Com_drop_materialized_view	0
 Com_drop_view	1
+Com_refresh_materialized_view	0
 Opened_views	3
 show status like 'Opened_table%';
 Variable_name	Value

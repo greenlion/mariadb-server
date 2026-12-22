@@ -1,0 +1,2266 @@
+/* Copyright (c) 2026, Oracle and/or its affiliates.
+
+   This program is free software; you can redistribute it and/or modify
+   it under the terms of the GNU General Public License, version 2.0,
+   as published by the Free Software Foundation.
+
+   This program is distributed in the hope that it will be useful,
+   but WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+   GNU General Public License, version 2.0, for more details.
+
+   You should have received a copy of the GNU General Public License
+   along with this program; if not, write to the Free Software
+   Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA */
+
+/**
+  @file sql/sql_mview.cc
+
+  CREATE / DROP / REFRESH / ALTER / SHOW CREATE MATERIALIZED VIEW, ported
+  from WarpSQL.
+
+  A materialized view is a base table. The statements analyse the definition
+  with the resolver, and then create, fill and drop the table with internally
+  generated SQL statements that are executed in the session (Ed_connection)
+  with the binary log turned off; the original statement is what is written
+  to the binary log, so a replica builds the view from its own data.
+*/
+
+#include "mariadb.h"
+#include "sql_priv.h"
+#include "sql_class.h"
+#include "sql_mview.h"
+#include "sql_base.h"
+#include "sql_db.h"
+#include "sql_parse.h"
+#include "sql_prepare.h"
+#include "sql_select.h"
+#include "sql_show.h"
+#include "sql_table.h"
+#include "sql_view.h"
+#include "sql_acl.h"
+#include "debug_sync.h"
+#include "discover.h"
+#include "log.h"
+#include "rpl_rli.h"
+#include "table_cache.h"
+#include "transaction.h"
+#include "tztime.h"
+#include "unireg.h"
+#include <algorithm>
+#include <functional>
+
+/** Prefix of every internal column / index name */
+#define MVIEW_INTERNAL_PREFIX "mv$"
+/** Makes the name of the binlog position table from the name of the view */
+#define MVIEW_STATE_SUFFIX "$mv_state"
+
+std::atomic<uint64_t> mview_registry_version{1};
+
+namespace {
+
+typedef std::vector<std::string> String_vector;
+typedef std::vector<const Field*> Field_vector;
+
+/* ------------------------------------------------------------------ */
+/* Names and errors                                                    */
+/* ------------------------------------------------------------------ */
+
+std::string to_std(const LEX_CSTRING &str)
+{
+  return str.str ? std::string(str.str, str.length) : std::string();
+}
+
+LEX_CSTRING to_lex(const std::string &str)
+{
+  return {str.data(), str.size()};
+}
+
+std::string quote(const std::string &name)
+{
+  std::string res= "`";
+  for (char c : name)
+  {
+    if (c == '`')
+      res.push_back('`');
+    res.push_back(c);
+  }
+  res.push_back('`');
+  return res;
+}
+
+std::string qualified(const std::string &db, const std::string &name)
+{
+  return quote(db) + "." + quote(name);
+}
+
+std::string string_literal(const std::string &text)
+{
+  std::string res= "'";
+  for (char c : text)
+  {
+    if (c == '\'' || c == '\\')
+      res.push_back('\\');
+    res.push_back(c);
+  }
+  res.push_back('\'');
+  return res;
+}
+
+/** Empty if the name of the view is too long to have a state table */
+std::string state_table_name(const std::string &view)
+{
+  std::string name= view + MVIEW_STATE_SUFFIX;
+  if (system_charset_info->numchars(name.data(), name.data() + name.size()) >
+      NAME_CHAR_LEN)
+    name.clear();
+  return name;
+}
+
+bool unsupported(const char *what)
+{
+  my_error(ER_MVIEW_UNSUPPORTED_DEFINITION, MYF(0), what);
+  return true;
+}
+
+bool unsupported_table(const TABLE_LIST *tl, const char *why)
+{
+  my_error(ER_MVIEW_UNSUPPORTED_TABLE, MYF(0), tl->db.str ? tl->db.str : "",
+           tl->table_name.str ? tl->table_name.str : tl->alias.str, why);
+  return true;
+}
+
+bool table_exists(THD *thd, const LEX_CSTRING &db, const LEX_CSTRING &name)
+{
+  return ha_table_exists(thd, &db, &name, NULL, NULL, NULL, 0);
+}
+
+bool not_a_mview(const LEX_CSTRING &db, const LEX_CSTRING &name)
+{
+  my_error(ER_MVIEW_NOT_A_MVIEW, MYF(0), db.str, name.str);
+  return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* The serialized definition                                           */
+/* ------------------------------------------------------------------ */
+
+/*
+  A record is a sequence of fields: a one letter tag, the length of the
+  value in decimal, ':' and the value. A list is a repeated tag, a nested
+  record is a value. A reader skips the tags that it doesn't know.
+*/
+void put(std::string *out, char tag, const std::string &value)
+{
+  out->push_back(tag);
+  out->append(std::to_string(value.size()));
+  out->push_back(':');
+  out->append(value);
+}
+
+void put(std::string *out, char tag, const String_vector &values)
+{
+  for (const std::string &value : values)
+    put(out, tag, value);
+}
+
+void put_num(std::string *out, char tag, longlong value)
+{
+  put(out, tag, std::to_string(value));
+}
+
+class Record_reader
+{
+  const char *m_pos, *m_end;
+public:
+  char tag= 0;
+  std::string value;
+  bool error= false;
+  explicit Record_reader(const char *str, size_t length)
+   :m_pos(str), m_end(str + length)
+  {}
+  explicit Record_reader(const std::string &record)
+   :Record_reader(record.data(), record.size())
+  {}
+  bool next()
+  {
+    if (m_pos == m_end)
+      return false;
+    tag= *m_pos++;
+    size_t length= 0;
+    const char *start= m_pos;
+    for ( ; m_pos < m_end && my_isdigit(&my_charset_latin1, *m_pos); m_pos++)
+    {
+      length= length * 10 + (*m_pos - '0');
+      if (length > FRM_MAX_SIZE)
+        break;
+    }
+    if (m_pos == start || m_pos == m_end || *m_pos != ':' ||
+        length > (size_t) (m_end - m_pos - 1))
+    {
+      error= true;
+      return false;
+    }
+    value.assign(m_pos + 1, length);
+    m_pos+= 1 + length;
+    return true;
+  }
+  longlong num() const { return strtoll(value.c_str(), NULL, 10); }
+};
+
+std::string serialize(const Mview_def &def)
+{
+  std::string out;
+  put(&out, 'E', def.engine);
+  put(&out, 'D', def.definition);
+  put(&out, 'U', def.user_columns);
+  put_num(&out, 'A', def.is_aggregate);
+  put_num(&out, 'Z', def.time_zone_dependent);
+  for (const Mview_table &table : def.tables)
+  {
+    std::string rec;
+    put(&rec, 'd', table.db);
+    put(&rec, 't', table.table);
+    put(&rec, 'a', table.alias);
+    put_num(&rec, 'k', (int) table.key_kind);
+    put_num(&rec, 'n', table.null_supplying);
+    put(&rec, 'p', table.pk_columns);
+    put(&rec, 'c', table.key_columns);
+    put(&rec, 'r', table.ref_columns);
+    put(&out, 'T', rec);
+  }
+  put_num(&out, 'R', def.root);
+  put(&out, 'F', def.from_sql);
+  put(&out, 'P', def.from_template);
+  put(&out, 'W', def.where_sql);
+  put(&out, 'L', def.detail_columns);
+  put(&out, 'S', def.detail_select);
+  put_num(&out, 'I', def.delta_capable);
+  put(&out, 'G', def.group_exprs);
+  put(&out, 'V', def.view_group_columns);
+  put(&out, 'C', def.count_column);
+  for (const Mview_agg_state &state : def.states)
+  {
+    std::string rec;
+    put_num(&rec, 'k', state.kind);
+    put(&rec, 'c', state.column);
+    put(&rec, 'a', state.arg_sql);
+    put(&rec, 'f', state.full_sql);
+    put_num(&rec, 'n', state.count_state);
+    put(&out, 'M', rec);
+  }
+  put(&out, 'N', def.state_name);
+  return out;
+}
+
+bool deserialize_table(const std::string &record, Mview_table *table)
+{
+  Record_reader r(record);
+  while (r.next())
+  {
+    switch (r.tag) {
+    case 'd': table->db= r.value; break;
+    case 't': table->table= r.value; break;
+    case 'a': table->alias= r.value; break;
+    case 'k': table->key_kind= (Mview_key_kind) r.num(); break;
+    case 'n': table->null_supplying= r.num(); break;
+    case 'p': table->pk_columns.push_back(r.value); break;
+    case 'c': table->key_columns.push_back(r.value); break;
+    case 'r': table->ref_columns.push_back(r.value); break;
+    }
+  }
+  return r.error;
+}
+
+bool deserialize_state(const std::string &record, Mview_agg_state *state)
+{
+  Record_reader r(record);
+  while (r.next())
+  {
+    switch (r.tag) {
+    case 'k': state->kind= (Mview_agg_state::Kind) r.num(); break;
+    case 'c': state->column= r.value; break;
+    case 'a': state->arg_sql= r.value; break;
+    case 'f': state->full_sql= r.value; break;
+    case 'n': state->count_state= (int) r.num(); break;
+    }
+  }
+  return r.error;
+}
+
+bool deserialize(const char *str, size_t length, Mview_def *def)
+{
+  Record_reader r(str, length);
+  while (r.next())
+  {
+    switch (r.tag) {
+    case 'E': def->engine= r.value; break;
+    case 'D': def->definition= r.value; break;
+    case 'U': def->user_columns.push_back(r.value); break;
+    case 'A': def->is_aggregate= r.num(); break;
+    case 'Z': def->time_zone_dependent= r.num(); break;
+    case 'T':
+      def->tables.emplace_back();
+      if (deserialize_table(r.value, &def->tables.back()))
+        return true;
+      break;
+    case 'R': def->root= (unsigned) r.num(); break;
+    case 'F': def->from_sql= r.value; break;
+    case 'P': def->from_template= r.value; break;
+    case 'W': def->where_sql= r.value; break;
+    case 'L': def->detail_columns= r.value; break;
+    case 'S': def->detail_select= r.value; break;
+    case 'I': def->delta_capable= r.num(); break;
+    case 'G': def->group_exprs.push_back(r.value); break;
+    case 'V': def->view_group_columns.push_back(r.value); break;
+    case 'C': def->count_column= r.value; break;
+    case 'M':
+      def->states.emplace_back();
+      if (deserialize_state(r.value, &def->states.back()))
+        return true;
+      break;
+    case 'N': def->state_name= r.value; break;
+    }
+  }
+  return r.error || def->definition.empty() || def->tables.empty() ||
+         def->root >= def->tables.size() || def->from_sql.empty() ||
+         def->group_exprs.size() != def->view_group_columns.size();
+}
+
+/* ------------------------------------------------------------------ */
+/* The .frm file                                                       */
+/* ------------------------------------------------------------------ */
+
+void store_header(uchar *to, Mview_table_kind kind, const Mview_def &def)
+{
+  to[0]= (uchar) kind;
+  to[1]= MVIEW_FRM_FORMAT;
+  to[2]= (uchar) def.refresh_mode;
+  to[3]= def.unfilled ? MVIEW_FRM_FLAG_UNFILLED : 0;
+  int8store(to + 4, def.epoch);
+}
+
+/** The value of EXTRA2_MVIEW for a new table */
+std::string frm_value(Mview_table_kind kind, const Mview_def &def)
+{
+  uchar header[MVIEW_FRM_HEADER_SIZE];
+  store_header(header, kind, def);
+  std::string res((const char*) header, sizeof(header));
+  if (kind == MVIEW_VIEW_TABLE)
+    res+= serialize(def);
+  return res;
+}
+
+/** The header in the image of a .frm file; NULL if there is none */
+uchar *find_frm_header(uchar *frm, size_t length)
+{
+  if (length < FRM_HEADER_SIZE || !is_binary_frm_header(frm))
+    return NULL;
+  const uchar *pos= frm + FRM_HEADER_SIZE;
+  const uchar *end= pos + uint2korr(frm + 4);
+  if (end > frm + length || *pos == '/')
+    return NULL;
+  while (pos + 3 <= end)
+  {
+    uchar type= *pos++;
+    size_t len= extra2_read_len(&pos, end);
+    if (!len || pos + len > end)
+      return NULL;
+    if (type == EXTRA2_MVIEW)
+      return len < MVIEW_FRM_HEADER_SIZE ? NULL : const_cast<uchar*>(pos);
+    pos+= len;
+  }
+  return NULL;
+}
+
+/**
+  Store the refresh mode, the flags and the epoch of a view. The caller has
+  an exclusive metadata lock on the table.
+
+  The file is replaced with a rename: after a crash it is the old or the new
+  one. The size of the header is fixed, nothing else in the file moves.
+*/
+bool store_frm_header(THD *thd, const Mview_def &def)
+{
+  char path[FN_REFLEN + 1], file[FN_REFLEN + 1], tmp_file[FN_REFLEN + 1];
+  const uchar *frm;
+  size_t length;
+  DBUG_ENTER("store_frm_header");
+
+  build_table_filename(path, sizeof(path) - 1, def.db.c_str(),
+                       def.name.c_str(), "", 0);
+  strxnmov(file, sizeof(file) - 1, path, reg_ext, NullS);
+  char tmp_name[60];
+  my_snprintf(tmp_name, sizeof(tmp_name), "%s-mview-%lx-%llx", tmp_file_prefix,
+              current_pid, (ulonglong) thd->thread_id);
+  build_table_filename(tmp_file, sizeof(tmp_file) - 1, def.db.c_str(),
+                       tmp_name, reg_ext, FN_IS_TMP);
+
+  if (readfrm(path, &frm, &length))
+  {
+    my_error(ER_NO_SUCH_TABLE, MYF(0), def.db.c_str(), def.name.c_str());
+    DBUG_RETURN(true);
+  }
+  bool res= true;
+  if (uchar *header= find_frm_header(const_cast<uchar*>(frm), length))
+  {
+    store_header(header, MVIEW_VIEW_TABLE, def);
+    if (!writefile(tmp_file, def.db.c_str(), def.name.c_str(), false, frm,
+                   length))
+    {
+      res= mysql_file_rename(key_file_frm, tmp_file, file, MYF(MY_WME)) ||
+           (opt_sync_frm && my_sync_dir_by_file(file, MYF(MY_WME)));
+      if (res)
+        mysql_file_delete(key_file_frm, tmp_file, MYF(0));
+    }
+  }
+  else
+    my_error(ER_MVIEW_BAD_METADATA, MYF(0), def.db.c_str(), def.name.c_str(),
+             "no metadata in the .frm file");
+  my_free(const_cast<uchar*>(frm));
+
+  tdc_remove_table(thd, def.db.c_str(), def.name.c_str());
+  DBUG_RETURN(res);
+}
+
+/**
+  Read the definition of a view. The caller has a metadata lock on it.
+  @retval true  it isn't a view or can't be read (reported)
+*/
+bool load_definition(THD *thd, TABLE_LIST *view, Mview_def *def)
+{
+  TABLE_LIST tl;
+  tl.init_one_table(&view->db, &view->table_name, NULL, TL_READ);
+  Mview_table_kind kind= MVIEW_NOT_A_MVIEW;
+  bool res= true;
+  std::string reason;
+
+  Dummy_error_handler error_handler;
+  thd->push_internal_handler(&error_handler);
+  if (TABLE_SHARE *share= tdc_acquire_share(thd, &tl, GTS_TABLE))
+  {
+    kind= (Mview_table_kind) share->mview_kind;
+    res= mview_def_from_share(share, def, &reason);
+    tdc_release_share(share);
+  }
+  thd->pop_internal_handler();
+
+  if (kind != MVIEW_VIEW_TABLE)
+    return not_a_mview(view->db, view->table_name);
+  if (res)
+    my_error(ER_MVIEW_BAD_METADATA, MYF(0), view->db.str,
+             view->table_name.str, reason.c_str());
+  return res;
+}
+
+uint64_t next_epoch(uint64_t previous)
+{
+  const uint64_t now= my_hrtime().val;
+  return now > previous ? now : previous + 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Metadata locks                                                      */
+/* ------------------------------------------------------------------ */
+
+/**
+  Metadata locks held for the whole statement: exclusive locks on the tables
+  of the view, shared read-only locks on the base tables while the view is
+  filled. They have explicit duration: the internal statements commit and
+  release the transactional locks of the session.
+*/
+class Mview_locks
+{
+  THD *m_thd;
+  std::vector<MDL_ticket*> m_tickets;
+  std::vector<MDL_request*> m_requests;
+  bool m_ddl= false;
+
+  void add(MDL_key::enum_mdl_namespace space, const char *db,
+           const char *name, enum_mdl_type type)
+  {
+    for (MDL_request *r : m_requests)
+    {
+      if (r->key.mdl_namespace() == space && !strcmp(r->key.db_name(), db) &&
+          !strcmp(r->key.name(), name))
+        return;
+    }
+    if (MDL_request *r= new (m_thd->mem_root) MDL_request)
+    {
+      MDL_REQUEST_INIT(r, space, db, name, type, MDL_EXPLICIT);
+      m_requests.push_back(r);
+    }
+  }
+public:
+  explicit Mview_locks(THD *thd) :m_thd(thd) {}
+  ~Mview_locks()
+  {
+    for (MDL_ticket *ticket : m_tickets)
+      m_thd->mdl_context.release_lock(ticket);
+  }
+
+  /** A table that the statement creates, changes or drops */
+  void add_exclusive(const char *db, const char *name)
+  {
+    m_ddl= true;
+    add(MDL_key::SCHEMA, db, "", MDL_INTENTION_EXCLUSIVE);
+    add(MDL_key::TABLE, db, name, MDL_EXCLUSIVE);
+  }
+  void add_view(const char *db, const char *name)
+  {
+    add_exclusive(db, name);
+    const std::string state= state_table_name(name);
+    if (!state.empty())
+      add_exclusive(db, state.c_str());
+  }
+  /** A table that must not change */
+  void add_read_only(const char *db, const char *name)
+  {
+    add(MDL_key::TABLE, db, name, MDL_SHARED_READ_ONLY);
+  }
+
+  /** Acquire what was added, all at once */
+  bool lock()
+  {
+    const double timeout= (double) m_thd->variables.lock_wait_timeout;
+    if (m_ddl)
+    {
+      /* As lock_table_names(): BACKUP before the tables */
+      MDL_request backup;
+      MDL_REQUEST_INIT(&backup, MDL_key::BACKUP, "", "", MDL_BACKUP_DDL,
+                       MDL_EXPLICIT);
+      if (m_thd->has_read_only_protection() ||
+          m_thd->mdl_context.acquire_lock(&backup, timeout))
+        return true;
+      m_tickets.push_back(backup.ticket);
+      m_ddl= false;
+    }
+    MDL_request_list list;
+    for (MDL_request *r : m_requests)
+      list.push_front(r);
+    if (list.is_empty())
+      return false;
+    if (m_thd->mdl_context.acquire_locks(&list, timeout))
+      return true;
+    for (MDL_request *r : m_requests)
+      m_tickets.push_back(r->ticket);
+    m_requests.clear();
+    return false;
+  }
+};
+
+/* ------------------------------------------------------------------ */
+/* Internal statements                                                 */
+/* ------------------------------------------------------------------ */
+
+/** The internal statements send nothing to the client */
+class Protocol_mview final :public Protocol_text
+{
+public:
+  explicit Protocol_mview(THD *thd_arg) :Protocol_text(thd_arg) {}
+  bool write() override { return false; }
+  bool send_result_set_metadata(List<Item> *, uint) override { return false; }
+  enum enum_protocol_type type() override { return PROTOCOL_DISCARD; }
+protected:
+  bool send_ok(uint, uint, ulonglong, ulonglong, const char *) override
+  { return false; }
+  bool send_eof(uint, uint) override { return false; }
+  bool send_error(uint, const char *, const char *) override { return false; }
+};
+
+
+/**
+  The environment of the internal statements: the session may change the
+  tables of materialized views, has all the privileges, does not write to
+  the binary log, does not commit by itself, and parses the generated SQL the
+  way it was printed (sql_mode='', utf8mb4).
+
+  The rows of a view are computed in UTC: only in a time zone without
+  daylight saving time is every date and time one point in time.
+*/
+class Internal_session
+{
+  THD *m_thd;
+  const bool m_maintenance;
+  Security_context *m_sctx;
+  Security_context m_internal_sctx;
+  const sql_mode_t m_sql_mode;
+  const ulonglong m_option_bits;
+  const uint m_autocommit;
+  CHARSET_INFO *m_cs_client, *m_cs_results, *m_cl_connection;
+  const ha_rows m_select_limit;
+  Time_zone *m_time_zone;
+  sp_rcontext *m_spcont;
+#ifdef HAVE_REPLICATION
+  bool m_gtid_pending= false;
+#endif
+public:
+  explicit Internal_session(THD *thd)
+   :m_thd(thd), m_maintenance(thd->mview_maintenance),
+    m_sctx(thd->security_ctx),
+    m_sql_mode(thd->variables.sql_mode),
+    m_option_bits(thd->variables.option_bits),
+    m_autocommit(thd->server_status & SERVER_STATUS_AUTOCOMMIT),
+    m_cs_client(thd->variables.character_set_client),
+    m_cs_results(thd->variables.character_set_results),
+    m_cl_connection(thd->variables.collation_connection),
+    m_select_limit(thd->variables.select_limit),
+    m_time_zone(thd->variables.time_zone),
+    m_spcont(thd->spcont)
+  {
+    m_internal_sctx.init();
+    m_internal_sctx.skip_grants();
+    thd->security_ctx= &m_internal_sctx;
+    thd->mview_maintenance= true;
+    thd->variables.sql_mode= 0;
+    thd->variables.option_bits&= ~(OPTION_BIN_LOG | OPTION_SAFE_UPDATES);
+    thd->variables.option_bits|= OPTION_BIN_TMP_LOG_OFF | OPTION_BIG_SELECTS |
+                                 OPTION_NOT_AUTOCOMMIT;
+    thd->server_status&= ~SERVER_STATUS_AUTOCOMMIT;
+    thd->variables.character_set_client= &my_charset_utf8mb4_general_ci;
+    thd->variables.character_set_results= &my_charset_utf8mb4_general_ci;
+    thd->variables.collation_connection= &my_charset_utf8mb4_general_ci;
+    thd->update_charset();
+    thd->variables.select_limit= HA_POS_ERROR;
+    thd->variables.time_zone= my_tz_UTC;
+    /* They are not statements of the stored procedure that we may be in */
+    thd->spcont= NULL;
+#ifdef HAVE_REPLICATION
+    /*
+      The GTID of the statement is recorded with the statement, not with the
+      commits of the internal statements.
+    */
+    if (thd->rgi_slave)
+    {
+      m_gtid_pending= thd->rgi_slave->gtid_pending;
+      thd->rgi_slave->gtid_pending= false;
+    }
+#endif
+  }
+
+  ~Internal_session()
+  {
+#ifdef HAVE_REPLICATION
+    if (m_thd->rgi_slave)
+      m_thd->rgi_slave->gtid_pending= m_gtid_pending;
+#endif
+    m_thd->spcont= m_spcont;
+    m_thd->variables.time_zone= m_time_zone;
+    m_thd->variables.select_limit= m_select_limit;
+    m_thd->variables.character_set_client= m_cs_client;
+    m_thd->variables.character_set_results= m_cs_results;
+    m_thd->variables.collation_connection= m_cl_connection;
+    m_thd->update_charset();
+    m_thd->server_status|= m_autocommit;
+    m_thd->variables.option_bits= m_option_bits;
+    m_thd->variables.sql_mode= m_sql_mode;
+    m_thd->mview_maintenance= m_maintenance;
+    m_thd->security_ctx= m_sctx;
+  }
+
+  /**
+    Execute a statement.
+    @param report  its error becomes the error of the session
+  */
+  bool run(const std::string &sql, bool report= true)
+  {
+    if (m_thd->killed)
+    {
+      if (report)
+        m_thd->send_kill_message();
+      return true;
+    }
+    LEX_STRING text;
+    if (!(text.str= m_thd->strmake(sql.data(), sql.size())))
+      return true;
+    text.length= sql.size();
+    Protocol_mview protocol(m_thd);
+    Ed_connection connection(m_thd);
+    /* The text of the statement is what goes to the binary log at the end */
+    const CSET_STRING query= m_thd->query_string;
+    const bool res= connection.execute_direct(&protocol, text);
+    m_thd->set_query(query);
+    if (!res)
+      return false;
+    if (report && !m_thd->is_error())
+    {
+      const uint code= connection.get_last_errno();
+      my_message(code ? code : ER_UNKNOWN_ERROR, connection.get_last_error(),
+                 MYF(0));
+    }
+    return true;
+  }
+
+  /** CREATE TABLE of a table of a materialized view */
+  bool create_table(const std::string &sql, Mview_table_kind kind,
+                    const Mview_def &def, bool report= true)
+  {
+    const std::string value= frm_value(kind, def);
+    m_thd->mview_create_def= {(const uchar*) value.data(), value.size()};
+    const bool res= run(sql, report);
+    m_thd->mview_create_def= {NULL, 0};
+    return res;
+  }
+
+  /** End the transaction of the internal statements */
+  bool end(bool failed)
+  {
+    if (!failed)
+      failed= trans_commit_stmt(m_thd) || trans_commit(m_thd);
+    if (failed)
+    {
+      trans_rollback_stmt(m_thd);
+      trans_rollback(m_thd);
+    }
+    m_thd->release_transactional_locks();
+    return failed;
+  }
+};
+
+/* ------------------------------------------------------------------ */
+/* Checks of the definition                                            */
+/* ------------------------------------------------------------------ */
+
+/** What the checks of the select learn about its shape */
+struct Mview_analysis
+{
+  bool has_aggregates= false;
+  bool is_aggregate= false;
+  bool time_zone_dependent= false;
+  /// GROUP BY, or the select list of SELECT DISTINCT
+  std::vector<Item*> group_items;
+};
+
+/** What CREATE needs besides the Mview_def */
+struct Mview_build
+{
+  String_vector column_definitions;
+  String_vector index_definitions;
+};
+
+/** Checks that need only the parse tree */
+bool check_parsed_query(LEX *lex)
+{
+  SELECT_LEX_UNIT *unit= &lex->unit;
+  SELECT_LEX *sl= lex->first_select_lex();
+
+  if (unit->is_unit_op() || sl->next_select())
+    return unsupported("set operations (UNION, INTERSECT, EXCEPT)");
+  if (sl->tvc)
+    return unsupported("VALUES");
+  if (unit->with_clause)
+    return unsupported("common table expressions");
+  if (!sl->table_list.elements)
+    return unsupported("the SELECT has no tables");
+  for (TABLE_LIST *tl= sl->table_list.first; tl; tl= tl->next_local)
+  {
+    if (tl->table_function)
+      return unsupported("table functions");
+    if (tl->derived)
+      return unsupported("derived tables");
+    if (tl->lock_type >= TL_FIRST_WRITE ||
+        tl->lock_type == TL_READ_WITH_SHARED_LOCKS)
+      return unsupported("locking clauses");
+    /* The maintenance puts other tables in the place of the base tables */
+#ifdef WITH_PARTITION_STORAGE_ENGINE
+    if (tl->partition_names && tl->partition_names->elements)
+      return unsupported("partition selection");
+#endif
+    if (tl->index_hints && tl->index_hints->elements)
+      return unsupported("index hints");
+    if (tl->vers_conditions.is_set())
+      return unsupported("FOR SYSTEM_TIME");
+  }
+  if (sl->first_inner_unit())
+    return unsupported("subqueries");
+  if (sl->limit_params.explicit_limit)
+    return unsupported("LIMIT");
+  if (sl->order_list.elements)
+    return unsupported("ORDER BY");
+  if (sl->olap != UNSPECIFIED_OLAP_TYPE)
+    return unsupported("GROUP BY WITH ROLLUP");
+  if (sl->have_window_funcs())
+    return unsupported("window functions");
+  return false;
+}
+
+/** The tables as they were opened: only permanent user base tables */
+bool check_opened_tables(LEX *lex)
+{
+  for (TABLE_LIST *tl= lex->query_tables; tl; tl= tl->next_global)
+  {
+    if (tl->view)
+      return unsupported_table(tl, "it is a view");
+    if (tl->schema_table || !tl->table)
+      return unsupported_table(tl, "it is not a base table");
+    const TABLE_SHARE *share= tl->table->s;
+    if (share->tmp_table != NO_TMP_TABLE)
+      return unsupported_table(tl, "it is a temporary table");
+    if (share->mview_kind)
+      return unsupported_table(tl, "it is a materialized view");
+    if (share->table_type == TABLE_TYPE_SEQUENCE)
+      return unsupported_table(tl, "it is a sequence");
+    if (tl->table->versioned())
+      return unsupported_table(tl, "it is system versioned");
+    if (share->table_category != TABLE_CATEGORY_USER)
+      return unsupported_table(tl, "it is a system table");
+  }
+  return false;
+}
+
+typedef std::function<bool(Item*)> Item_visitor;
+
+/** Call the visitor for the item and its arguments until it returns true */
+bool visit_items(Item *item, Item_visitor visitor)
+{
+  return item && item->walk(&Item::call_visitor_processor, &visitor, 0);
+}
+
+/** Call a function for every ON condition of a join tree */
+bool for_each_join_condition(List<TABLE_LIST> *tables,
+                             const std::function<bool(Item*)> &function)
+{
+  List_iterator_fast<TABLE_LIST> it(*tables);
+  while (TABLE_LIST *tl= it++)
+  {
+    if (tl->on_expr && function(tl->on_expr))
+      return true;
+    if (tl->nested_join &&
+        for_each_join_condition(&tl->nested_join->join_list, function))
+      return true;
+  }
+  return false;
+}
+
+bool is_timestamp(const Item *item)
+{
+  return item->field_type() == MYSQL_TYPE_TIMESTAMP;
+}
+
+/**
+  Check an expression of the definition: it has to give the same value
+  whenever and in whatever session it is evaluated.
+*/
+bool check_expression(Item *root, Mview_analysis *analysis)
+{
+  std::string what;
+  visit_items(root, [&](Item *item) -> bool
+  {
+    if (is_timestamp(item))
+      analysis->time_zone_dependent= true;
+    switch (item->type()) {
+    case Item::SUBSELECT_ITEM:
+      what= "subqueries";
+      return true;
+    case Item::PARAM_ITEM:
+      what= "parameters";
+      return true;
+    case Item::WINDOW_FUNC_ITEM:
+      what= "window functions";
+      return true;
+    case Item::SUM_FUNC_ITEM:
+      switch (((Item_sum*) item)->sum_func()) {
+      case Item_sum::UDF_SUM_FUNC:
+      case Item_sum::SP_AGGREGATE_FUNC:
+        what= "loadable and stored aggregate functions";
+        return true;
+      default:
+        analysis->has_aggregates= true;
+        return false;
+      }
+    case Item::FIELD_ITEM:
+    case Item::REF_ITEM:                        // what it refers to is visited
+      return false;
+    case Item::FUNC_ITEM:
+      switch (((Item_func*) item)->functype()) {
+      case Item_func::FUNC_SP:
+        what= "stored functions";
+        return true;
+      case Item_func::UDF_FUNC:
+        what= "loadable functions";
+        return true;
+      case Item_func::FT_FUNC:
+        what= "full-text search";
+        return true;
+      default:
+        break;
+      }
+      break;
+    default:
+      break;
+    }
+    Item::vcol_func_processor_result res;
+    if (item->check_vcol_func_processor(&res) ||
+        (res.errors & (VCOL_NOT_STRICTLY_DETERMINISTIC | VCOL_IMPOSSIBLE |
+                       VCOL_NEXTVAL)))
+    {
+      what= "'";
+      what+= res.name ? res.name : "expression";
+      what+= "' is not deterministic or depends on the session";
+      return true;
+    }
+    return false;
+  });
+  return what.empty() ? false : unsupported(what.c_str());
+}
+
+Item *where_condition(SELECT_LEX *sl)
+{
+  return sl->join ? sl->join->conds : sl->where;
+}
+
+/** Checks of the resolved select; fills in the analysis */
+bool check_resolved_query(SELECT_LEX *sl, Mview_analysis *analysis)
+{
+  if (sl->having || (sl->join && sl->join->having))
+    return unsupported("HAVING (a table cannot hide groups)");
+  List_iterator_fast<Item> it(sl->item_list);
+  while (Item *item= it++)
+  {
+    if (check_expression(item, analysis))
+      return true;
+  }
+  if (check_expression(where_condition(sl), analysis) ||
+      for_each_join_condition(&sl->top_join_list, [&](Item *cond)
+                              { return check_expression(cond, analysis); }))
+    return true;
+  for (ORDER *group= sl->group_list.first; group; group= group->next)
+  {
+    if (check_expression(*group->item, analysis))
+      return true;
+    analysis->group_items.push_back(*group->item);
+  }
+  const bool grouped= sl->group_list.elements || analysis->has_aggregates;
+  const bool distinct= sl->options & SELECT_DISTINCT;
+  if (distinct)
+  {
+    if (grouped)
+      return unsupported("SELECT DISTINCT with GROUP BY or aggregate "
+                         "functions");
+    /* DISTINCT is GROUP BY all the select expressions */
+    it.rewind();
+    while (Item *item= it++)
+      analysis->group_items.push_back(item);
+  }
+  analysis->is_aggregate= grouped || distinct;
+  for (Item *item : analysis->group_items)
+  {
+    /* GROUP BY <number> would be a position in the generated statements */
+    if (item->const_item())
+      return unsupported("constant GROUP BY or DISTINCT expressions");
+  }
+  return false;
+}
+
+/* ------------------------------------------------------------------ */
+/* Row keys and column definitions                                     */
+/* ------------------------------------------------------------------ */
+
+/**
+  Can the column be part of a row key made of columns: the maintenance
+  compares the values that it decodes from row images to it exactly.
+*/
+bool row_key_column(const Field *field)
+{
+  if (field->invisible > INVISIBLE_USER || field->vcol_info ||
+      (field->flags & BLOB_FLAG))
+    return false;
+  switch (field->real_type()) {
+  case MYSQL_TYPE_FLOAT:                        // no exact literal
+  case MYSQL_TYPE_GEOMETRY:
+  case MYSQL_TYPE_NULL:
+    return false;
+  default:
+    return true;
+  }
+}
+
+/**
+  The row key of a base table instance (see Mview_key_kind): the PRIMARY KEY;
+  else a UNIQUE key of NOT NULL columns; else, for a join view, every column
+  that row_key_column() accepts; else none.
+*/
+Mview_key_kind choose_row_key(const TABLE *table, bool aggregate,
+                              Field_vector *fields)
+{
+  const TABLE_SHARE *share= table->s;
+  const uint primary= share->primary_key;
+
+  for (uint pass= 0; pass <= share->keys; pass++)
+  {
+    /* The primary key first, then the others */
+    const uint nr= pass ? pass - 1 : primary;
+    if (nr >= share->keys || (pass && nr == primary))
+      continue;
+    const KEY *key= table->key_info + nr;
+    bool usable= (key->flags & HA_NOSAME) && !(key->flags & HA_NULL_PART_KEY) &&
+                 key->algorithm != HA_KEY_ALG_LONG_HASH &&
+                 !key->without_overlaps;
+    fields->clear();
+    for (uint part= 0; usable && part < key->user_defined_key_parts; part++)
+    {
+      /* The column: the field of a key part on a prefix is another one */
+      const Field *field= table->field[key->key_part[part].fieldnr - 1];
+      usable= field->invisible <= INVISIBLE_USER;
+      fields->push_back(field);
+    }
+    if (usable && !fields->empty())
+      return pass ? Mview_key_kind::UNIQUE : Mview_key_kind::PRIMARY;
+  }
+  fields->clear();
+  if (aggregate)
+    return Mview_key_kind::NONE;
+  for (Field **ptr= table->field; *ptr; ptr++)
+  {
+    if (row_key_column(*ptr))
+      fields->push_back(*ptr);
+  }
+  return Mview_key_kind::COLUMNS;
+}
+
+/** "type [CHARACTER SET cs COLLATE cl]" of a column for the values of a
+    field */
+std::string column_type(const Field *field)
+{
+  if (field->type() == MYSQL_TYPE_NULL)
+    return "binary(0)";
+  StringBuffer<MAX_FIELD_WIDTH> type(system_charset_info);
+  field->sql_type(type);
+  std::string res(type.ptr(), type.length());
+  if (field->has_charset() && field->charset() != &my_charset_bin)
+  {
+    res+= " CHARACTER SET " + to_std(field->charset()->cs_name);
+    res+= " COLLATE " + to_std(field->charset()->coll_name);
+  }
+  return res;
+}
+
+/**
+  The type of an INVISIBLE column that the generated columns read. Not CHAR:
+  its value depends on the sql_mode (PAD_CHAR_TO_FULL_LENGTH), so it cannot
+  be used in a STORED generated column.
+*/
+std::string stored_type(const Field *field)
+{
+  const std::string type= column_type(field);
+  return field->real_type() == MYSQL_TYPE_STRING &&
+         !type.compare(0, 5, "char(") ? "var" + type : type;
+}
+
+/**
+  Every column is nullable: a column of an outer joined table is NULL in a
+  NULL-extended row, and nothing is gained from NOT NULL in a table nobody
+  inserts into.
+*/
+std::string column_definition(const std::string &name,
+                              const std::string &type, bool invisible)
+{
+  return quote(name) + " " + type + (invisible ? " NULL INVISIBLE" : " NULL");
+}
+
+/** Can the columns make a secondary index without prefixes */
+bool indexable(const Field_vector &fields)
+{
+  size_t length= 0;
+  if (fields.empty() || fields.size() > 16)
+    return false;
+  for (const Field *field : fields)
+  {
+    if ((field->flags & BLOB_FLAG) || field->type() == MYSQL_TYPE_NULL ||
+        field->real_type() == MYSQL_TYPE_GEOMETRY)
+      return false;
+    length+= field->pack_length() + 3;
+  }
+  return length <= 3000;
+}
+
+/** Makes the fields that CREATE TABLE ... SELECT would make */
+class Result_fields
+{
+  THD *m_thd;
+  TABLE m_table;
+  TABLE_SHARE m_share;
+public:
+  explicit Result_fields(THD *thd) :m_thd(thd)
+  {
+    m_table.reset();
+    m_table.s= &m_share;
+    init_tmp_table_share(thd, &m_share, "", 0, "", "", true);
+    m_table.in_use= thd;
+  }
+  Field *make(Item *item)
+  {
+    Field *field= item->create_field_for_create_select(m_thd->mem_root,
+                                                       &m_table);
+    if (!field && !m_thd->is_error())
+      my_error(ER_OUT_OF_RESOURCES, MYF(0));
+    return field;
+  }
+};
+
+/* ------------------------------------------------------------------ */
+/* Building the definition                                             */
+/* ------------------------------------------------------------------ */
+
+std::string print_item(Item *item, enum_query_type type= QT_ORDINARY)
+{
+  StringBuffer<512> buffer(&my_charset_utf8mb4_bin);
+  item->print(&buffer, type);
+  return std::string(buffer.ptr(), buffer.length());
+}
+
+/** The names of the user columns, by the rules of CREATE VIEW */
+bool user_column_names(THD *thd, SELECT_LEX *sl, String_vector *names)
+{
+  LEX *lex= thd->lex;
+  List_iterator_fast<Item> it(sl->item_list);
+  Item *item;
+  if (lex->view_list.elements)
+  {
+    if (lex->view_list.elements != sl->item_list.elements)
+    {
+      my_message(ER_VIEW_WRONG_LIST, ER_THD(thd, ER_VIEW_WRONG_LIST), MYF(0));
+      return true;
+    }
+    List_iterator_fast<LEX_CSTRING> nm(lex->view_list);
+    while ((item= it++))
+    {
+      item->set_name(thd, *nm++);
+      item->base_flags|= item_base_t::IS_EXPLICIT_NAME;
+    }
+    it.rewind();
+  }
+  make_valid_column_names(thd, sl->item_list);
+  if (check_duplicate_names(thd, sl->item_list, 1))
+    return true;
+  while ((item= it++))
+  {
+    if (!strncasecmp(item->name.str, STRING_WITH_LEN(MVIEW_INTERNAL_PREFIX)))
+    {
+      my_error(ER_WRONG_COLUMN_NAME, MYF(0), item->name.str);
+      return true;
+    }
+    names->push_back(to_std(item->name));
+  }
+  return false;
+}
+
+bool is_null_supplying(const TABLE_LIST *tl)
+{
+  for ( ; tl; tl= tl->embedding)
+  {
+    if (tl->outer_join & (JOIN_TYPE_LEFT | JOIN_TYPE_RIGHT))
+      return true;
+  }
+  return false;
+}
+
+std::string print_from(THD *thd, SELECT_LEX *sl, enum_query_type type)
+{
+  StringBuffer<1024> buffer(&my_charset_utf8mb4_bin);
+  sl->print_from(thd, &buffer, type);
+  return "FROM " + std::string(buffer.ptr(), buffer.length());
+}
+
+/**
+  The parts that join views and aggregate views share: the table instances,
+  the columns they are referenced by, FROM and WHERE.
+
+  Every column reference of the definition is made to print as
+  `alias`.`column`, so that the maintenance can put another table with the
+  same columns under the alias (see Mview_def::from_template).
+*/
+bool build_tables(THD *thd, SELECT_LEX *sl, const Mview_analysis &analysis,
+                  Mview_def *def)
+{
+  {
+    StringBuffer<1024> buffer(&my_charset_utf8mb4_bin);
+    thd->lex->unit.print(&buffer, enum_query_type(QT_VIEW_INTERNAL |
+                                                  QT_NO_DATA_EXPANSION));
+    def->definition.assign(buffer.ptr(), buffer.length());
+  }
+
+  std::vector<TABLE_LIST*> leaves;
+  std::vector<std::vector<bool>> referenced;
+  bool root_found= false;
+  List_iterator_fast<TABLE_LIST> li(sl->leaf_tables);
+  while (TABLE_LIST *tl= li++)
+  {
+    Mview_table mt;
+    mt.db= to_std(tl->db);
+    mt.table= to_std(tl->table_name);
+    mt.alias= to_std(tl->alias);
+    mt.null_supplying= is_null_supplying(tl);
+    for (const TABLE_LIST *other : leaves)
+    {
+      if (tl->alias.streq(other->alias))
+      {
+        /* db1.t and db2.t: legal, but alias.column would be ambiguous */
+        my_error(ER_NONUNIQ_TABLE, MYF(0), tl->alias.str);
+        return true;
+      }
+    }
+    if (!root_found && !mt.null_supplying)
+    {
+      def->root= (unsigned) def->tables.size();
+      root_found= true;
+    }
+    Field_vector key;
+    mt.key_kind= choose_row_key(tl->table, analysis.is_aggregate, &key);
+    referenced.emplace_back(tl->table->s->fields, false);
+    for (const Field *field : key)
+    {
+      mt.pk_columns.push_back(to_std(field->field_name));
+      referenced.back()[field->field_index]= true;
+    }
+    def->tables.push_back(mt);
+    leaves.push_back(tl);
+  }
+  if (!root_found)
+    return unsupported("every table is on the inner side of an outer join");
+
+  auto collect= [&](Item *root) -> bool
+  {
+    return visit_items(root, [&](Item *item) -> bool
+    {
+      if (item->type() != Item::FIELD_ITEM)
+        return false;
+      Item_field *field= (Item_field*) item;
+      for (size_t i= 0; i < leaves.size(); i++)
+      {
+        if (leaves[i]->table == field->field->table)
+        {
+          referenced[i][field->field->field_index]= true;
+          field->db_name= Lex_ident_db();
+          return false;
+        }
+      }
+      return true;
+    });
+  };
+  bool foreign= false;
+  List_iterator_fast<Item> it(sl->item_list);
+  while (Item *item= it++)
+    foreign|= collect(item);
+  for (Item *item : analysis.group_items)
+    foreign|= collect(item);
+  foreign|= collect(where_condition(sl));
+  foreign|= for_each_join_condition(&sl->top_join_list, collect);
+  if (foreign)
+    return unsupported("a column of an unknown table");
+  for (size_t i= 0; i < leaves.size(); i++)
+  {
+    for (uint f= 0; f < leaves[i]->table->s->fields; f++)
+    {
+      if (referenced[i][f])
+        def->tables[i].ref_columns.
+          push_back(to_std(leaves[i]->table->field[f]->field_name));
+    }
+  }
+
+  def->from_sql= print_from(thd, sl, QT_NO_DATA_EXPANSION);
+  {
+    std::vector<Lex_ident_table> saved;
+    String_vector sources;
+    sources.reserve(leaves.size());
+    for (size_t i= 0; i < leaves.size(); i++)
+    {
+      saved.push_back(leaves[i]->table_name);
+      sources.push_back(MVIEW_INTERNAL_PREFIX "source$" + std::to_string(i));
+      leaves[i]->table_name= Lex_ident_table(to_lex(sources.back()));
+    }
+    def->from_template=
+      print_from(thd, sl, enum_query_type(QT_NO_DATA_EXPANSION |
+                                          QT_ITEM_IDENT_SKIP_DB_NAMES));
+    for (size_t i= 0; i < leaves.size(); i++)
+      leaves[i]->table_name= saved[i];
+  }
+  if (Item *where= where_condition(sl))
+    def->where_sql= print_item(where);
+  return false;
+}
+
+/** The layout and the metadata of a join view */
+bool build_join_view(THD *thd, SELECT_LEX *sl, Mview_def *def,
+                     Mview_build *build)
+{
+  Result_fields result_fields(thd);
+  struct Plain_column
+  {
+    const Field *base;
+    std::string name, type;
+  };
+  /* The user columns that are a column of a table instance as it is */
+  std::vector<Plain_column> plain_columns;
+
+  def->detail_select= "SELECT ";
+  List_iterator_fast<Item> it(sl->item_list);
+  for (const std::string &name : def->user_columns)
+  {
+    Item *item= it++;
+    Field *field= result_fields.make(item);
+    if (!field)
+      return true;
+    const std::string type= column_type(field);
+    build->column_definitions.push_back(column_definition(name, type, false));
+    if (item->real_item()->type() == Item::FIELD_ITEM)
+      plain_columns.push_back({((Item_field*) item->real_item())->field, name,
+                               type});
+    if (!def->detail_columns.empty())
+    {
+      def->detail_select+= ", ";
+      def->detail_columns+= ", ";
+    }
+    def->detail_select+= print_item(item) + " AS " + quote(name);
+    def->detail_columns+= quote(name);
+  }
+
+  /*
+    The row key of every table instance, in a column of the user that is
+    exactly the column of the instance, else in an INVISIBLE column.
+  */
+  List_iterator_fast<TABLE_LIST> li(sl->leaf_tables);
+  for (size_t instance= 0; instance < def->tables.size(); instance++)
+  {
+    Mview_table &mt= def->tables[instance];
+    const std::string number= std::to_string(instance);
+    Field_vector key;
+    choose_row_key((li++)->table, false, &key);
+    for (size_t part= 0; part < key.size(); part++)
+    {
+      const Field *field= key[part];
+      const std::string type= column_type(field);
+      std::string key_column;
+      for (const Plain_column &plain : plain_columns)
+      {
+        if (plain.base == field && plain.type == type)
+        {
+          key_column= plain.name;
+          break;
+        }
+      }
+      if (key_column.empty())
+      {
+        key_column= MVIEW_INTERNAL_PREFIX "pk" + number + "_" +
+                    std::to_string(part);
+        build->column_definitions.push_back(column_definition(key_column, type,
+                                                              true));
+        def->detail_select+= ", " + quote(mt.alias) + "." +
+                             quote(mt.pk_columns[part]) + " AS " +
+                             quote(key_column);
+        def->detail_columns+= ", " + quote(key_column);
+      }
+      mt.key_columns.push_back(key_column);
+    }
+    /* The first columns of a wide key narrow the rows down just as well */
+    Field_vector indexed(key.begin(),
+                         key.begin() + std::min<size_t>(key.size(), 16));
+    while (!indexed.empty() && !indexable(indexed))
+      indexed.pop_back();
+    if (!indexed.empty())
+    {
+      std::string columns;
+      for (size_t part= 0; part < indexed.size(); part++)
+        columns+= (part ? ", " : "") + quote(mt.key_columns[part]);
+      build->index_definitions.push_back("KEY " +
+                                         quote(MVIEW_INTERNAL_PREFIX "ix_pk" +
+                                               number) + " (" + columns + ")");
+    }
+  }
+  /* The statements that fill the view never name it */
+  build->column_definitions.push_back(quote(MVIEW_INTERNAL_PREFIX "row_id") +
+    " bigint unsigned NOT NULL AUTO_INCREMENT INVISIBLE PRIMARY KEY");
+  return false;
+}
+
+/* ------------------------------------------------------------------ */
+/* Aggregate views                                                     */
+/* ------------------------------------------------------------------ */
+
+/** Prints as a piece of SQL over the columns of the view table */
+class Item_mview_sql: public Item_null
+{
+  LEX_CSTRING m_sql;
+public:
+  Item_mview_sql(THD *thd, const LEX_CSTRING &sql) :Item_null(thd), m_sql(sql)
+  {}
+  void print(String *str, enum_query_type) override
+  { str->append(m_sql.str, m_sql.length); }
+  Item *shallow_copy(THD *thd) const override
+  { return get_item_copy<Item_mview_sql>(thd, this); }
+  Item *deep_copy(THD *thd) const override
+  { return shallow_copy_with_checks(thd); }
+};
+
+/**
+  Builds the layout of an aggregate view: the aggregate states, and the user
+  columns as generated columns over the states and the group columns.
+*/
+class Aggregate_builder
+{
+  THD *m_thd;
+  const std::vector<Item*> &m_group_items;
+  Mview_def *m_def;
+  Result_fields *m_result_fields;
+
+public:
+  String_vector state_definitions;
+
+  Aggregate_builder(THD *thd, const std::vector<Item*> &group_items,
+                    Mview_def *def, Result_fields *result_fields)
+   :m_thd(thd), m_group_items(group_items), m_def(def),
+    m_result_fields(result_fields)
+  {}
+
+  /**
+    The expression with the GROUP BY expressions and the aggregate functions
+    in it replaced by columns of the view table.
+    @return NULL on error (reported)
+  */
+  Item *rewrite(Item *item)
+  {
+    for (size_t i= 0; i < m_group_items.size(); i++)
+    {
+      if (item == m_group_items[i] ||
+          item->real_item() == m_group_items[i]->real_item() ||
+          item->real_item()->eq(m_group_items[i]->real_item(),
+                                Item::Eq_config(true)))
+        return sql_item(quote(m_def->view_group_columns[i]));
+    }
+    switch (item->type()) {
+    case Item::SUM_FUNC_ITEM:
+      return finalise((Item_sum*) item);
+    case Item::REF_ITEM:
+      return rewrite(*((Item_ref*) item)->ref);
+    case Item::FIELD_ITEM:
+      unsupported(("column " + print_item(item) + " must be a GROUP BY "
+                   "expression or inside an aggregate function").c_str());
+      return NULL;
+    case Item::COND_ITEM:
+    {
+      List_iterator<Item> it(*((Item_cond*) item)->argument_list());
+      while (Item *arg= it++)
+      {
+        Item *replacement= rewrite(arg);
+        if (!replacement)
+          return NULL;
+        if (replacement != arg)
+          m_thd->change_item_tree(it.ref(), replacement);
+      }
+      return item;
+    }
+    case Item::FUNC_ITEM:
+    {
+      Item_func *func= (Item_func*) item;
+      for (uint i= 0; i < func->argument_count(); i++)
+      {
+        Item *replacement= rewrite(func->arguments()[i]);
+        if (!replacement)
+          return NULL;
+        if (replacement != func->arguments()[i])
+          m_thd->change_item_tree(func->arguments() + i, replacement);
+      }
+      return item;
+    }
+    default:
+      break;
+    }
+    /* A constant stays; anything else that has columns is not known */
+    if (visit_items(item, [](Item *sub)
+                    { return sub->type() == Item::FIELD_ITEM ||
+                             sub->type() == Item::SUM_FUNC_ITEM; }))
+    {
+      unsupported("this kind of expression over GROUP BY expressions and "
+                  "aggregate functions");
+      return NULL;
+    }
+    return item;
+  }
+
+private:
+  Item *sql_item(const std::string &sql)
+  {
+    const char *text= m_thd->strmake(sql.data(), sql.size());
+    return text ? new (m_thd->mem_root)
+                    Item_mview_sql(m_thd, {text, sql.size()}) : NULL;
+  }
+
+  /** The state of a kind and an aggregate; made if there is none yet */
+  int state(Mview_agg_state::Kind kind, const std::string &arg_sql,
+            const std::string &full_sql, const std::string &type,
+            int count_state)
+  {
+    for (size_t i= 0; i < m_def->states.size(); i++)
+    {
+      if (m_def->states[i].kind == kind &&
+          m_def->states[i].full_sql == full_sql)
+        return (int) i;
+    }
+    Mview_agg_state s;
+    s.kind= kind;
+    s.column= MVIEW_INTERNAL_PREFIX "s" + std::to_string(m_def->states.size());
+    s.arg_sql= arg_sql;
+    s.full_sql= full_sql;
+    s.count_state= count_state;
+    state_definitions.push_back(column_definition(s.column, type, true));
+    m_def->states.push_back(s);
+    return (int) m_def->states.size() - 1;
+  }
+
+  std::string column(int index) const
+  { return quote(m_def->states[index].column); }
+
+  int count_state(const std::string &arg_sql)
+  {
+    return state(Mview_agg_state::COUNT, arg_sql, "count(" + arg_sql + ")",
+                 "bigint", -1);
+  }
+
+  static std::string decimal_type(uint precision, uint scale)
+  {
+    return "decimal(" +
+           std::to_string(MY_MIN(precision, DECIMAL_MAX_PRECISION)) + "," +
+           std::to_string(MY_MIN(scale, DECIMAL_MAX_SCALE)) + ")";
+  }
+
+  static bool is_exact(const Item *arg)
+  {
+    return arg->result_type() == INT_RESULT ||
+           arg->result_type() == DECIMAL_RESULT;
+  }
+
+  /** SUM(arg), paired with COUNT(arg) */
+  int sum_state(Item *arg, const std::string &arg_sql)
+  {
+    const int count= count_state(arg_sql);
+    const std::string type= is_exact(arg) ?
+      decimal_type(arg->decimal_precision() + DECIMAL_LONGLONG_DIGITS,
+                   arg->decimals) : "double";
+    return state(Mview_agg_state::SUM, arg_sql, "sum(" + arg_sql + ")", type,
+                 count);
+  }
+
+  /** The value of an aggregate function from the columns of the view */
+  Item *finalise(Item_sum *sum)
+  {
+    const bool one_arg= sum->get_arg_count() == 1;
+    Item *arg= one_arg ? sum->get_arg(0) : NULL;
+    const std::string arg_sql= one_arg ? print_item(arg) : "";
+    switch (one_arg ? sum->sum_func() : Item_sum::GROUP_CONCAT_FUNC) {
+    case Item_sum::COUNT_FUNC:
+      /* COUNT(*), COUNT(1): the number of rows */
+      if (arg->const_item() && !arg->maybe_null())
+        return sql_item(quote(m_def->count_column));
+      return sql_item(column(count_state(arg_sql)));
+    case Item_sum::SUM_FUNC:
+      return sql_item(column(sum_state(arg, arg_sql)));
+    case Item_sum::AVG_FUNC:
+    {
+      const int s= sum_state(arg, arg_sql);
+      return sql_item("(" + column(s) + " / nullif(" +
+                      column(m_def->states[s].count_state) + ",0))");
+    }
+    case Item_sum::MIN_FUNC:
+    case Item_sum::MAX_FUNC:
+    {
+      const bool is_min= sum->sum_func() == Item_sum::MIN_FUNC;
+      Field *field= m_result_fields->make(sum);
+      if (!field)
+        return NULL;
+      return sql_item(column(state(is_min ? Mview_agg_state::MIN :
+                                            Mview_agg_state::MAX, arg_sql,
+                                   (is_min ? "min(" : "max(") + arg_sql + ")",
+                                   stored_type(field), -1)));
+    }
+    case Item_sum::STD_FUNC:
+    case Item_sum::VARIANCE_FUNC:
+    {
+      /*
+        From the number of the values n, their sum and the sum of their
+        squares: n * SUM(x * x) - SUM(x) * SUM(x) is exact. Not for floating
+        point numbers (the difference of two large sums loses the digits of
+        a small variance), and not for numbers so long that the sums do not
+        fit a DECIMAL: these are computed again.
+      */
+      const uint digits= arg->decimal_precision();
+      if (!is_exact(arg) || digits > 13)
+        break;
+      const int s= sum_state(arg, arg_sql);
+      const int c= m_def->states[s].count_state;
+      const std::string square= "((" + arg_sql + ") * (" + arg_sql + "))";
+      const int q= state(Mview_agg_state::SUM, square, "sum(" + square + ")",
+                         decimal_type(2 * digits + DECIMAL_LONGLONG_DIGITS,
+                                      2 * arg->decimals), c);
+      const bool sample= ((Item_sum_variance*) sum)->sample != 0;
+      const std::string n= column(c);
+      const std::string variance=
+        "(case when " + n + (sample ? " > 1" : " > 0") + " then cast((" + n +
+        " * " + column(q) + ") - (" + column(s) + " * " + column(s) +
+        ") as double) / (cast(" + n + " as double) * " +
+        (sample ? "(" + n + " - 1)" : n) + ") end)";
+      return sql_item(sum->sum_func() == Item_sum::STD_FUNC ?
+                      "sqrt" + variance : variance);
+    }
+    default:
+      break;
+    }
+    /* Any other aggregate function: its value is stored and recomputed */
+    Field *field= m_result_fields->make(sum);
+    if (!field)
+      return NULL;
+    return sql_item(column(state(Mview_agg_state::RECOMPUTE, arg_sql,
+                                 print_item(sum), stored_type(field), -1)));
+  }
+};
+
+/** The layout and the metadata of an aggregate view */
+bool build_aggregate_view(THD *thd, SELECT_LEX *sl,
+                          const std::vector<Item*> &group_items,
+                          Mview_def *def, Mview_build *build)
+{
+  Result_fields result_fields(thd);
+  def->is_aggregate= true;
+  def->state_name= state_table_name(def->name);
+  if (def->state_name.empty())
+  {
+    my_error(ER_TOO_LONG_IDENT, MYF(0), def->name.c_str());
+    return true;
+  }
+  def->count_column= MVIEW_INTERNAL_PREFIX "count";
+
+  Field_vector group_fields;
+  std::string index_columns;
+  for (size_t i= 0; i < group_items.size(); i++)
+  {
+    const std::string name= MVIEW_INTERNAL_PREFIX "g" + std::to_string(i);
+    Field *field= result_fields.make(group_items[i]);
+    if (!field)
+      return true;
+    def->group_exprs.push_back(print_item(group_items[i]));
+    def->view_group_columns.push_back(name);
+    build->column_definitions.push_back(column_definition(name,
+                                                          stored_type(field),
+                                                          true));
+    group_fields.push_back(field);
+    index_columns+= (i ? ", " : "") + quote(name);
+  }
+  if (indexable(group_fields))
+    build->index_definitions.push_back("KEY " +
+                                       quote(MVIEW_INTERNAL_PREFIX "ix_group") +
+                                       " (" + index_columns + ")");
+  build->column_definitions.push_back(column_definition(def->count_column,
+                                                        "bigint", true));
+
+  /*
+    The types of the user columns first, from the expressions as they are;
+    then the expressions over the columns of the view.
+  */
+  String_vector types, generated;
+  List_iterator_fast<Item> it(sl->item_list);
+  while (Item *item= it++)
+  {
+    Field *field= result_fields.make(item);
+    if (!field)
+      return true;
+    types.push_back(column_type(field));
+  }
+  Aggregate_builder builder(thd, group_items, def, &result_fields);
+  it.rewind();
+  for (size_t i= 0; i < types.size(); i++)
+  {
+    Item *expr= builder.rewrite(it++);
+    if (!expr)
+      return true;
+    generated.push_back(quote(def->user_columns[i]) + " " + types[i] +
+                        " GENERATED ALWAYS AS (" + print_item(expr) +
+                        ") STORED");
+  }
+  for (const std::string &state : builder.state_definitions)
+    build->column_definitions.push_back(state);
+  for (const std::string &column : generated)
+    build->column_definitions.push_back(column);
+
+  /*
+    Deltas can be added if no row is NULL-extended and every state is one
+    that can be added to.
+  */
+  def->delta_capable= true;
+  for (const Mview_table &mt : def->tables)
+  {
+    if (mt.null_supplying)
+      def->delta_capable= false;
+  }
+  for (const Mview_agg_state &state : def->states)
+  {
+    if (state.kind == Mview_agg_state::RECOMPUTE)
+      def->delta_capable= false;
+  }
+  return false;
+}
+
+/**
+  Open the tables of the definition, resolve and check it, and build the
+  metadata. The tables are closed again when this returns.
+*/
+bool analyse_definition(THD *thd, Mview_def *def, Mview_build *build)
+{
+  LEX *lex= thd->lex;
+  SELECT_LEX *sl= lex->first_select_lex();
+  /*
+    The resolver keeps the expressions printable for CREATE VIEW (it looks
+    at SQLCOM_CREATE_VIEW and at the context analysis flag).
+  */
+  const enum_sql_command save_command= lex->sql_command;
+  const uint8 save_context= lex->context_analysis_only;
+  lex->sql_command= SQLCOM_CREATE_VIEW;
+
+  bool res= thd->open_temporary_tables(lex->query_tables) ||
+            open_and_lock_tables(thd, lex->query_tables, TRUE, 0) ||
+            check_opened_tables(lex);
+  if (!res)
+  {
+    lex->context_analysis_only|= CONTEXT_ANALYSIS_ONLY_VIEW;
+    lex->resolve_optimizer_hints();
+    Mview_analysis analysis;
+    res= lex->unit.prepare(lex->unit.derived, 0, 0) ||
+         check_resolved_query(sl, &analysis) ||
+         user_column_names(thd, sl, &def->user_columns);
+    if (!res)
+    {
+      def->time_zone_dependent= analysis.time_zone_dependent;
+      /* Print the way the internal statements are parsed */
+      Sql_mode_instant_set sms(thd, 0);
+      res= build_tables(thd, sl, analysis, def) ||
+           (analysis.is_aggregate ?
+            build_aggregate_view(thd, sl, analysis.group_items, def, build) :
+            build_join_view(thd, sl, def, build));
+    }
+  }
+  res|= thd->is_error();
+
+  lex->unit.cleanup();
+  lex->sql_command= save_command;
+  lex->context_analysis_only= save_context;
+  if (res)
+    trans_rollback_stmt(thd);
+  else
+    res= trans_commit_stmt(thd);
+  close_thread_tables(thd);
+  if (!res)
+    res= trans_commit(thd);
+  thd->release_transactional_locks();
+  return res;
+}
+
+/* ------------------------------------------------------------------ */
+/* Filling the view                                                    */
+/* ------------------------------------------------------------------ */
+
+/** The statement that computes all the rows of the view */
+std::string insert_statement(const Mview_def &def)
+{
+  std::string sql= "INSERT INTO " + qualified(def.db, def.name) + " (";
+  if (!def.is_aggregate)
+    sql+= def.detail_columns + ") " + def.detail_select;
+  else
+  {
+    std::string select;
+    for (size_t i= 0; i < def.group_exprs.size(); i++)
+    {
+      sql+= quote(def.view_group_columns[i]) + ", ";
+      select+= def.group_exprs[i] + ", ";
+    }
+    sql+= quote(def.count_column);
+    select+= "count(0)";
+    for (const Mview_agg_state &state : def.states)
+    {
+      sql+= ", " + quote(state.column);
+      select+= ", " + state.full_sql;
+    }
+    sql+= ") SELECT " + select;
+  }
+  sql+= " " + def.from_sql;
+  if (!def.where_sql.empty())
+    sql+= " WHERE " + def.where_sql;
+  for (size_t i= 0; i < def.group_exprs.size(); i++)
+    sql+= (i ? ", " : " GROUP BY ") + def.group_exprs[i];
+  return sql;
+}
+
+/**
+  Fill the view. The base tables are locked against changes, so the end of
+  the binary log is the position as of which the view is exact.
+*/
+bool populate(Internal_session *session, const Mview_def &def, bool empty)
+{
+  if (!empty &&
+      session->run("DELETE FROM " + qualified(def.db, def.name)))
+    return true;
+  if (def.is_aggregate)
+  {
+    const std::string table= qualified(def.db, def.state_name);
+    std::string file;
+    ulonglong position= 0;
+#ifdef HAVE_REPLICATION
+    if (mysql_bin_log.is_open())
+    {
+      LOG_INFO info;
+      if (!mysql_bin_log.get_current_log(&info))
+      {
+        file= info.log_file_name + dirname_length(info.log_file_name);
+        position= info.pos;
+      }
+    }
+#endif
+    if ((!empty && session->run("DELETE FROM " + table)) ||
+        session->run("INSERT INTO " + table + " (binlog_file, binlog_pos) "
+                     "VALUES (" + string_literal(file) + ", " +
+                     std::to_string(position) + ")"))
+      return true;
+  }
+  return session->run(insert_statement(def));
+}
+
+/** Is a DELETE and INSERT that failed rolled back */
+bool is_transactional(const Mview_def &def)
+{
+  return !strcasecmp(def.engine.c_str(), "InnoDB");
+}
+
+bool check_statement(THD *thd)
+{
+  if (thd->locked_tables_mode)
+  {
+    my_error(ER_LOCK_OR_ACTIVE_TRANSACTION, MYF(0));
+    return true;
+  }
+  return false;
+}
+
+/** The end of every statement that succeeded */
+bool finish(THD *thd)
+{
+  mview_registry_version.fetch_add(1);
+  if (write_bin_log(thd, true, thd->query(), thd->query_length()))
+    return true;
+  my_ok(thd);
+  return false;
+}
+
+/** Nothing maintains the views yet: don't let SYNCHRONOUS pass silently */
+void warn_not_maintained(THD *thd, Mview_refresh_mode mode)
+{
+  if (mode == Mview_refresh_mode::SYNCHRONOUS)
+    push_warning(thd, Sql_condition::WARN_LEVEL_WARN,
+                 ER_MVIEW_NOT_MAINTAINED,
+                 ER_THD(thd, ER_MVIEW_NOT_MAINTAINED));
+}
+
+/** Drop the tables of a CREATE that failed; its error is kept */
+void drop_after_error(THD *thd, const Mview_def &def)
+{
+  const killed_state killed= thd->killed;
+  thd->killed= NOT_KILLED;
+  {
+    Internal_session session(thd);
+    std::string sql= "DROP TABLE IF EXISTS " + qualified(def.db, def.name);
+    if (def.is_aggregate)
+      sql+= ", " + qualified(def.db, def.state_name);
+    session.end(session.run(sql, false));
+  }
+  if (killed != NOT_KILLED)
+    thd->killed= killed;
+}
+
+bool create_mview(THD *thd, TABLE_LIST *view, const LEX_CSTRING &engine,
+                  Mview_refresh_mode mode)
+{
+  LEX *lex= thd->lex;
+  const char *db= view->db.str, *name= view->table_name.str;
+  DBUG_ENTER("create_mview");
+
+  if (check_statement(thd) || check_parsed_query(lex))
+    DBUG_RETURN(true);
+  if (error_if_mysql50_prefix(name, ER_WRONG_TABLE_NAME))
+    DBUG_RETURN(true);
+  if (is_infoschema_db(&view->db) || is_perfschema_db(&view->db) ||
+      view->db.streq(MYSQL_SCHEMA_NAME))
+  {
+    my_error(ER_DBACCESS_DENIED_ERROR, MYF(0), thd->security_ctx->priv_user,
+             thd->security_ctx->priv_host, db);
+    DBUG_RETURN(true);
+  }
+  if (check_access(thd, CREATE_ACL, db, &view->grant.privilege,
+                   &view->grant.m_internal, 0, 0) ||
+      check_grant(thd, CREATE_ACL, view, FALSE, 1, FALSE))
+    DBUG_RETURN(true);
+  /*
+    Before any lock is taken: a user must not hold up or find out about
+    tables that they cannot read.
+  */
+  for (TABLE_LIST *tl= lex->query_tables; tl; tl= tl->next_global)
+  {
+    if (check_single_table_access(thd, SELECT_ACL, tl, FALSE))
+      DBUG_RETURN(true);
+  }
+  if (check_db_dir_existence(db))
+  {
+    my_error(ER_BAD_DB_ERROR, MYF(0), db);
+    DBUG_RETURN(true);
+  }
+
+  Mview_def def;
+  Mview_build build;
+  def.db= db;
+  def.name= name;
+  def.refresh_mode= mode;
+  def.epoch= next_epoch(0);
+  def.unfilled= true;
+  if (engine.str)
+  {
+    plugin_ref plugin= ha_resolve_by_name(thd, &engine, false);
+    if (!plugin)
+    {
+      my_error(ER_UNKNOWN_STORAGE_ENGINE, MYF(0), engine.str);
+      DBUG_RETURN(true);
+    }
+    def.engine= to_std(*plugin_name(plugin));
+  }
+  else
+    def.engine= to_std(*hton_name(ha_default_handlerton(thd)));
+
+  /* The base tables do not change until the view is filled */
+  Mview_locks locks(thd);
+  locks.add_view(db, name);
+  for (TABLE_LIST *tl= lex->query_tables; tl; tl= tl->next_global)
+    locks.add_read_only(tl->db.str, tl->table_name.str);
+  if (locks.lock())
+    DBUG_RETURN(true);
+
+  if (table_exists(thd, view->db, view->table_name))
+  {
+    if (!lex->create_info.if_not_exists())
+    {
+      my_error(ER_TABLE_EXISTS_ERROR, MYF(0), name);
+      DBUG_RETURN(true);
+    }
+    push_warning_printf(thd, Sql_condition::WARN_LEVEL_NOTE,
+                        ER_TABLE_EXISTS_ERROR,
+                        ER_THD(thd, ER_TABLE_EXISTS_ERROR), name);
+    DBUG_RETURN(finish(thd));
+  }
+
+  if (analyse_definition(thd, &def, &build))
+    DBUG_RETURN(true);
+  if (def.is_aggregate)
+  {
+    const LEX_CSTRING state= to_lex(def.state_name);
+    if (table_exists(thd, view->db, state))
+    {
+      my_error(ER_TABLE_EXISTS_ERROR, MYF(0), def.state_name.c_str());
+      DBUG_RETURN(true);
+    }
+  }
+
+  std::string create= "CREATE TABLE " + qualified(db, name) + " (";
+  std::string indexes;
+  for (size_t i= 0; i < build.column_definitions.size(); i++)
+    create+= (i ? ", " : "") + build.column_definitions[i];
+  for (const std::string &index : build.index_definitions)
+    indexes+= ", " + index;
+  const std::string options= ") ENGINE=" + quote(def.engine);
+
+  bool res;
+  {
+    Internal_session session(thd);
+    /*
+      Without the secondary indexes if the engine refuses them (the length
+      of a key depends on the row format, for example).
+    */
+    if (indexes.empty() ||
+        session.create_table(create + indexes + options, MVIEW_VIEW_TABLE,
+                             def, false))
+    {
+      if (session.create_table(create + options, MVIEW_VIEW_TABLE, def))
+      {
+        session.end(true);
+        DBUG_RETURN(true);
+      }
+    }
+    res= def.is_aggregate &&
+         session.create_table("CREATE TABLE " +
+                              qualified(db, def.state_name) +
+                              " (binlog_file varchar(512) CHARACTER SET utf8mb4"
+                              " COLLATE utf8mb4_bin NULL,"
+                              " binlog_pos bigint unsigned NULL" + options,
+                              MVIEW_STATE_TABLE, def);
+    DEBUG_SYNC(thd, "mview_created_not_filled");
+    res= session.end(res || populate(&session, def, true));
+  }
+  def.unfilled= false;
+  if (res || store_frm_header(thd, def))
+  {
+    drop_after_error(thd, def);
+    DBUG_RETURN(true);
+  }
+  warn_not_maintained(thd, mode);
+  DBUG_RETURN(finish(thd));
+}
+
+} // namespace
+
+/* ------------------------------------------------------------------ */
+/* The interface to the server                                         */
+/* ------------------------------------------------------------------ */
+
+bool mview_def_from_share(const TABLE_SHARE *share, Mview_def *def,
+                          std::string *reason)
+{
+  const LEX_CUSTRING &frm= share->mview_def;
+  if (share->mview_kind != MVIEW_VIEW_TABLE)
+  {
+    *reason= "not a materialized view";
+    return true;
+  }
+  if (frm.str[1] != MVIEW_FRM_FORMAT)
+  {
+    *reason= "unknown format";
+    return true;
+  }
+  def->db= to_std(share->db);
+  def->name= to_std(share->table_name);
+  def->refresh_mode= frm.str[2] ? Mview_refresh_mode::SYNCHRONOUS :
+                                  Mview_refresh_mode::MANUAL;
+  def->unfilled= frm.str[3] & MVIEW_FRM_FLAG_UNFILLED;
+  def->epoch= uint8korr(frm.str + 4);
+  if (deserialize((const char*) frm.str + MVIEW_FRM_HEADER_SIZE,
+                  frm.length - MVIEW_FRM_HEADER_SIZE, def))
+  {
+    *reason= "damaged";
+    return true;
+  }
+  return false;
+}
+
+
+/*
+  This does not put the table into the table definition cache and does not
+  discover it: DROP, RENAME and others ask about tables that they would not
+  open otherwise.
+*/
+Mview_table_kind mview_table_kind(THD *thd, const LEX_CSTRING &db,
+                                  const LEX_CSTRING &table_name)
+{
+  Mview_table_kind kind= MVIEW_NOT_A_MVIEW;
+  TDC_element *element= tdc_lock_share(thd, db.str, table_name.str);
+  if (element && element != MY_ERRPTR)
+  {
+    kind= (Mview_table_kind) element->share->mview_kind;
+    tdc_unlock_share(element);
+    return kind;
+  }
+
+  char path[FN_REFLEN + 1];
+  const uchar *frm= NULL;
+  size_t length;
+  build_table_filename(path, sizeof(path) - 1, db.str, table_name.str, "", 0);
+  if (!readfrm(path, &frm, &length))
+  {
+    if (const uchar *header= find_frm_header(const_cast<uchar*>(frm), length))
+      kind= (Mview_table_kind) header[0];
+  }
+  my_free(const_cast<uchar*>(frm));
+  return kind;
+}
+
+
+bool mview_check_table_change(THD *thd, const LEX_CSTRING &db,
+                              const LEX_CSTRING &table_name)
+{
+  if (thd->mview_maintenance ||
+      mview_table_kind(thd, db, table_name) == MVIEW_NOT_A_MVIEW)
+    return false;
+  my_error(ER_MVIEW_IS_READ_ONLY, MYF(0), db.str, table_name.str);
+  return true;
+}
+
+
+bool mview_check_table_drop(THD *thd, const LEX_CSTRING &db,
+                            const LEX_CSTRING &table_name)
+{
+  if (thd->mview_maintenance)
+    return false;
+  switch (mview_table_kind(thd, db, table_name)) {
+  case MVIEW_VIEW_TABLE:
+    my_error(ER_MVIEW_USE_DROP_MVIEW, MYF(0), db.str, table_name.str);
+    return true;
+  case MVIEW_STATE_TABLE:
+    my_error(ER_MVIEW_IS_READ_ONLY, MYF(0), db.str, table_name.str);
+    return true;
+  default:
+    return false;
+  }
+}
+
+
+bool mview_check_table_change(THD *thd, const TABLE_SHARE *share)
+{
+  if (!share->mview_kind || thd->mview_maintenance)
+    return false;
+  my_error(ER_MVIEW_IS_READ_ONLY, MYF(0), share->db.str,
+           share->table_name.str);
+  return true;
+}
+
+
+bool mview_show_create(THD *thd, const TABLE_SHARE *share, String *buffer)
+{
+  Mview_def def;
+  std::string reason;
+  if (mview_def_from_share(share, &def, &reason))
+  {
+    my_error(ER_MVIEW_BAD_METADATA, MYF(0), share->db.str,
+             share->table_name.str, reason.c_str());
+    return true;
+  }
+  std::string sql= "CREATE MATERIALIZED VIEW ";
+  if (!thd->db.str || def.db != thd->db.str)
+    sql+= quote(def.db) + ".";
+  sql+= quote(def.name) + " (";
+  for (size_t i= 0; i < def.user_columns.size(); i++)
+    sql+= (i ? ", " : "") + quote(def.user_columns[i]);
+  sql+= ") ENGINE=" + def.engine;
+  sql+= def.refresh_mode == Mview_refresh_mode::SYNCHRONOUS ?
+        " REFRESH SYNCHRONOUS" : " REFRESH MANUAL";
+  sql+= " AS " + def.definition;
+  buffer->length(0);
+  buffer->set_charset(&my_charset_utf8mb4_general_ci);
+  return buffer->append(sql.data(), sql.size());
+}
+
+/* ------------------------------------------------------------------ */
+/* Statements                                                          */
+/* ------------------------------------------------------------------ */
+
+bool Sql_cmd_create_mview::execute(THD *thd)
+{
+  LEX *lex= thd->lex;
+  bool link_to_local;
+  /* The first table of the statement is the view */
+  TABLE_LIST *view= lex->unlink_first_table(&link_to_local);
+  const bool res= create_mview(thd, view, engine, refresh_mode);
+  lex->link_first_table_back(view, link_to_local);
+  return res;
+}
+
+
+bool Sql_cmd_drop_mview::execute(THD *thd)
+{
+  TABLE_LIST *tables= thd->lex->query_tables;
+  DBUG_ENTER("Sql_cmd_drop_mview::execute");
+  if (check_statement(thd) ||
+      check_table_access(thd, DROP_ACL, tables, FALSE, UINT_MAX, FALSE))
+    DBUG_RETURN(true);
+
+  Mview_locks locks(thd);
+  for (TABLE_LIST *tl= tables; tl; tl= tl->next_global)
+    locks.add_view(tl->db.str, tl->table_name.str);
+  if (locks.lock())
+    DBUG_RETURN(true);
+
+  /* All the names are checked before anything is dropped */
+  std::string drop_list;
+  for (TABLE_LIST *tl= tables; tl; tl= tl->next_global)
+  {
+    if (mview_table_kind(thd, tl->db, tl->table_name) != MVIEW_VIEW_TABLE)
+    {
+      if (!thd->lex->if_exists() ||
+          table_exists(thd, tl->db, tl->table_name))
+        DBUG_RETURN(not_a_mview(tl->db, tl->table_name));
+      push_warning_printf(thd, Sql_condition::WARN_LEVEL_NOTE,
+                          ER_MVIEW_NOT_A_MVIEW,
+                          ER_THD(thd, ER_MVIEW_NOT_A_MVIEW), tl->db.str,
+                          tl->table_name.str);
+      continue;
+    }
+    const std::string db= to_std(tl->db);
+    drop_list+= (drop_list.empty() ? "" : ", ") +
+                qualified(db, to_std(tl->table_name));
+    /* The state table goes with the view */
+    const std::string state= state_table_name(to_std(tl->table_name));
+    if (!state.empty() &&
+        mview_table_kind(thd, tl->db, to_lex(state)) == MVIEW_STATE_TABLE)
+      drop_list+= ", " + qualified(db, state);
+  }
+  if (!drop_list.empty())
+  {
+    Internal_session session(thd);
+    if (session.end(session.run("DROP TABLE " + drop_list)))
+      DBUG_RETURN(true);
+  }
+  DBUG_RETURN(finish(thd));
+}
+
+
+bool Sql_cmd_refresh_mview::execute(THD *thd)
+{
+  TABLE_LIST *view= thd->lex->query_tables;
+  DBUG_ENTER("Sql_cmd_refresh_mview::execute");
+  if (check_statement(thd) ||
+      check_table_access(thd, ALTER_ACL, view, FALSE, UINT_MAX, FALSE))
+    DBUG_RETURN(true);
+
+  Mview_locks locks(thd);
+  locks.add_view(view->db.str, view->table_name.str);
+  if (locks.lock())
+    DBUG_RETURN(true);
+  Mview_def def;
+  if (load_definition(thd, view, &def))
+    DBUG_RETURN(true);
+  for (const Mview_table &mt : def.tables)
+    locks.add_read_only(mt.db.c_str(), mt.table.c_str());
+  if (locks.lock())
+    DBUG_RETURN(true);
+
+  def.epoch= next_epoch(def.epoch);
+  if (!is_transactional(def) && !def.unfilled)
+  {
+    /* An error leaves the view empty or half filled */
+    def.unfilled= true;
+    if (store_frm_header(thd, def))
+      DBUG_RETURN(true);
+  }
+  {
+    Internal_session session(thd);
+    if (session.end(populate(&session, def, false)))
+      DBUG_RETURN(true);
+  }
+  def.unfilled= false;
+  if (store_frm_header(thd, def))
+    DBUG_RETURN(true);
+  DBUG_RETURN(finish(thd));
+}
+
+
+bool Sql_cmd_alter_mview::execute(THD *thd)
+{
+  TABLE_LIST *view= thd->lex->query_tables;
+  DBUG_ENTER("Sql_cmd_alter_mview::execute");
+  if (check_statement(thd) ||
+      check_table_access(thd, ALTER_ACL, view, FALSE, UINT_MAX, FALSE))
+    DBUG_RETURN(true);
+
+  Mview_locks locks(thd);
+  locks.add_view(view->db.str, view->table_name.str);
+  if (locks.lock())
+    DBUG_RETURN(true);
+  Mview_def def;
+  if (load_definition(thd, view, &def))
+    DBUG_RETURN(true);
+  def.refresh_mode= m_mode;
+  def.epoch= next_epoch(def.epoch);
+  if (store_frm_header(thd, def))
+    DBUG_RETURN(true);
+  warn_not_maintained(thd, m_mode);
+  DBUG_RETURN(finish(thd));
+}

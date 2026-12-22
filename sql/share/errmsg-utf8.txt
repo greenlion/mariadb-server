@@ -12449,3 +12449,21 @@ ER_CANT_SET_IN_SUBSTATEMENT
         eng "Cannot set %s within a trigger or stored program"
 ER_REQUIRES_BINLOG_ENGINE
         eng "Using %s requires using binlog_storage_engine"
+ER_MVIEW_UNSUPPORTED_CLAUSE
+        eng "Materialized views do not support the %s clause"
+ER_MVIEW_ALTER_DEFINITION
+        eng "Changing the definition of a materialized view is not supported, drop and re-create the materialized view"
+ER_MVIEW_UNSUPPORTED_DEFINITION
+        eng "The definition of the materialized view is not supported: %s"
+ER_MVIEW_UNSUPPORTED_TABLE
+        eng "Table '%-.192s.%-.192s' cannot be used in a materialized view: %s"
+ER_MVIEW_NOT_A_MVIEW
+        eng "'%-.192s.%-.192s' is not a materialized view"
+ER_MVIEW_IS_READ_ONLY
+        eng "Table '%-.192s.%-.192s' is the storage of a materialized view and cannot be modified directly"
+ER_MVIEW_USE_DROP_MVIEW
+        eng "'%-.192s.%-.192s' is a materialized view, use DROP MATERIALIZED VIEW"
+ER_MVIEW_BAD_METADATA
+        eng "The metadata of materialized view '%-.192s.%-.192s' cannot be read: %s"
+ER_MVIEW_NOT_MAINTAINED
+        eng "REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views automatically yet; use REFRESH MATERIALIZED VIEW"

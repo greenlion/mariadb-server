@@ -5102,6 +5102,11 @@ public:
   }
   /* Commit both statement and full transaction */
   int commit_whole_transaction_and_close_tables();
+  /* The statement may change the tables of materialized views */
+  bool mview_maintenance= false;
+  /* The next CREATE TABLE makes a table of a materialized view: its metadata */
+  LEX_CUSTRING mview_create_def= {NULL, 0};
+
   void give_protection_error();
   /*
     Give an error if any of the following is true for this connection

@@ -1,0 +1,154 @@
+#
+# Materialized views: values that depend on the session, variance,
+# concurrent statements, REFRESH that fails
+#
+# The rows are computed in UTC and read in the time zone of the session
+SET time_zone = '+05:00';
+CREATE TABLE ts (id INT PRIMARY KEY, t TIMESTAMP NULL, d DATETIME) ENGINE=InnoDB;
+INSERT INTO ts VALUES (1, '2026-01-01 03:00:00', '2026-01-01 03:00:00'),
+(2, NULL, NULL);
+CREATE MATERIALIZED VIEW mv_ts ENGINE=InnoDB REFRESH MANUAL AS
+SELECT id, t, d FROM ts;
+SELECT * FROM mv_ts ORDER BY id;
+id	t	d
+1	2026-01-01 03:00:00	2026-01-01 03:00:00
+2	NULL	NULL
+SET time_zone = '+00:00';
+SELECT * FROM mv_ts ORDER BY id;
+id	t	d
+1	2025-12-31 22:00:00	2026-01-01 03:00:00
+2	NULL	NULL
+SELECT @@time_zone, @@autocommit, @@sql_log_bin;
+@@time_zone	@@autocommit	@@sql_log_bin
++00:00	1	1
+SET time_zone = DEFAULT;
+DROP MATERIALIZED VIEW mv_ts;
+DROP TABLE ts;
+# The settings of the session do not matter to the contents
+CREATE TABLE q (id INT PRIMARY KEY, `we``ird "col` VARCHAR(20)) ENGINE=InnoDB
+DEFAULT CHARSET=utf8mb4;
+INSERT INTO q VALUES (1, 'a\\b'), (2, 'it''s'), (3, 'plain');
+SET sql_mode = 'ANSI_QUOTES,NO_BACKSLASH_ESCAPES,PIPES_AS_CONCAT';
+SET sql_select_limit = 1;
+CREATE MATERIALIZED VIEW mv_q ENGINE=InnoDB REFRESH MANUAL AS
+SELECT id, "we`ird ""col" || '\x' AS "a`b" FROM q WHERE id <> 3;
+SET sql_select_limit = DEFAULT;
+SELECT * FROM mv_q ORDER BY id;
+id	a`b
+1	a\b\x
+2	it's\x
+SHOW CREATE MATERIALIZED VIEW mv_q;
+Materialized View	Create Materialized View
+mv_q	CREATE MATERIALIZED VIEW `mv_q` (`id`, `a``b`) ENGINE=InnoDB REFRESH MANUAL AS select `test`.`q`.`id` AS `id`,concat(`test`.`q`.`we``ird "col`,'\\x') AS `a``b` from `test`.`q` where `test`.`q`.`id` <> 3
+SELECT @@sql_mode;
+@@sql_mode
+PIPES_AS_CONCAT,ANSI_QUOTES,NO_BACKSLASH_ESCAPES
+SET sql_mode = DEFAULT;
+REFRESH MATERIALIZED VIEW mv_q;
+SELECT * FROM mv_q ORDER BY id;
+id	a`b
+1	a\b\x
+2	it's\x
+DROP MATERIALIZED VIEW mv_q;
+DROP TABLE q;
+# Variance and standard deviation: from exact sums, or recomputed
+CREATE TABLE n (id INT PRIMARY KEY, g INT, i INT, dc DECIMAL(8,3), dbl DOUBLE)
+ENGINE=InnoDB;
+INSERT INTO n VALUES (1,1,2,1.125,1e10),(2,1,4,2.250,1e10+1),(3,1,9,NULL,1e10+2),
+(4,2,7,5.500,3),(5,3,NULL,NULL,NULL);
+CREATE MATERIALIZED VIEW mv_n ENGINE=InnoDB REFRESH MANUAL AS
+SELECT g, VAR_POP(i) AS vp, VAR_SAMP(i) AS vs, STDDEV_POP(dc) AS sp,
+STDDEV_SAMP(dc) AS ss, VAR_POP(dbl) AS vd FROM n GROUP BY g;
+# The types are those of CREATE TABLE ... SELECT, and so are the values
+CREATE TABLE ctas AS
+SELECT g, VAR_POP(i) AS vp, VAR_SAMP(i) AS vs, STDDEV_POP(dc) AS sp,
+STDDEV_SAMP(dc) AS ss, VAR_POP(dbl) AS vd FROM n GROUP BY g;
+SELECT * FROM ctas ORDER BY g;
+g	vp	vs	sp	ss	vd
+1	8.6667	13.0000	0.5625000	0.7954951	0.6666666666666666
+2	0.0000	NULL	0.0000000	NULL	0
+3	NULL	NULL	NULL	NULL	NULL
+SELECT * FROM mv_n ORDER BY g;
+g	vp	vs	sp	ss	vd
+1	8.6667	13.0000	0.5625000	0.7954951	0.6666666666666666
+2	0.0000	NULL	0.0000000	NULL	0
+3	NULL	NULL	NULL	NULL	NULL
+(SELECT * FROM mv_n EXCEPT SELECT * FROM ctas) UNION ALL
+(SELECT * FROM ctas EXCEPT SELECT * FROM mv_n);
+g	vp	vs	sp	ss	vd
+DROP TABLE ctas;
+DROP MATERIALIZED VIEW mv_n;
+DROP TABLE n;
+# A REFRESH that fails keeps the rows of a transactional view
+CREATE TABLE b (id INT PRIMARY KEY, v BIGINT UNSIGNED) ENGINE=InnoDB;
+INSERT INTO b VALUES (1, 10), (2, 20);
+CREATE MATERIALIZED VIEW mv_b ENGINE=InnoDB REFRESH MANUAL AS
+SELECT id, v + 1 AS w FROM b;
+CREATE MATERIALIZED VIEW mv_ba ENGINE=InnoDB REFRESH MANUAL AS
+SELECT COUNT(*) AS c, MAX(v + 1) AS m FROM b;
+UPDATE b SET v = 18446744073709551615 WHERE id = 2;
+REFRESH MATERIALIZED VIEW mv_b;
+ERROR 22003: BIGINT UNSIGNED value is out of range in '`test`.`b`.`v` + 1'
+REFRESH MATERIALIZED VIEW mv_ba;
+ERROR 22003: BIGINT UNSIGNED value is out of range in '`test`.`b`.`v` + 1'
+SELECT * FROM mv_b ORDER BY id;
+id	w
+1	11
+2	21
+SELECT * FROM mv_ba;
+c	m
+2	21
+SELECT @@autocommit, @@in_transaction;
+@@autocommit	@@in_transaction
+1	0
+UPDATE b SET v = 30 WHERE id = 2;
+REFRESH MATERIALIZED VIEW mv_b;
+REFRESH MATERIALIZED VIEW mv_ba;
+SELECT * FROM mv_b ORDER BY id;
+id	w
+1	11
+2	31
+SELECT * FROM mv_ba;
+c	m
+2	31
+DROP MATERIALIZED VIEW mv_ba;
+# Writers of the base tables wait until the view is filled
+SET DEBUG_SYNC = 'mview_created_not_filled SIGNAL created WAIT_FOR go';
+CREATE MATERIALIZED VIEW mv_c ENGINE=InnoDB REFRESH MANUAL AS SELECT id, v FROM b;
+connect  con1, localhost, root;
+SET DEBUG_SYNC = 'now WAIT_FOR created';
+SET lock_wait_timeout = 1;
+SELECT COUNT(*) FROM b;
+COUNT(*)
+2
+INSERT INTO b VALUES (3, 30);
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+# and nobody sees a view that is not filled
+SELECT COUNT(*) FROM mv_c;
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+SET DEBUG_SYNC = 'now SIGNAL go';
+connection default;
+SELECT * FROM mv_c ORDER BY id;
+id	v
+1	10
+2	30
+connection con1;
+INSERT INTO b VALUES (3, 30);
+# CREATE that is killed leaves nothing
+connection default;
+SET DEBUG_SYNC = 'mview_created_not_filled SIGNAL created WAIT_FOR never';
+CREATE MATERIALIZED VIEW mv_k ENGINE=InnoDB REFRESH MANUAL AS SELECT COUNT(*) AS c FROM b;
+connection con1;
+SET DEBUG_SYNC = 'now WAIT_FOR created';
+connection default;
+ERROR 70100: Query execution was interrupted
+SHOW TABLES LIKE 'mv_k%';
+Tables_in_test (mv_k%)
+SET DEBUG_SYNC = 'RESET';
+CREATE MATERIALIZED VIEW mv_k ENGINE=InnoDB REFRESH MANUAL AS SELECT COUNT(*) AS c FROM b;
+SELECT * FROM mv_k;
+c
+3
+disconnect con1;
+DROP MATERIALIZED VIEW mv_b, mv_c, mv_k;
+DROP TABLE b;

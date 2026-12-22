@@ -564,6 +564,19 @@ void init_update_queries(void)
   sql_command_flags[SQLCOM_CREATE_VIEW]=    CF_CHANGES_DATA | CF_REEXECUTION_FRAGILE |
                                             CF_AUTO_COMMIT_TRANS;
   sql_command_flags[SQLCOM_DROP_VIEW]=      CF_CHANGES_DATA | CF_AUTO_COMMIT_TRANS;
+  /*
+    The internal statements that these run have the flags of their own; the
+    statement itself is always written to the binary log as a statement.
+  */
+  sql_command_flags[SQLCOM_CREATE_MATERIALIZED_VIEW]=
+  sql_command_flags[SQLCOM_DROP_MATERIALIZED_VIEW]=
+  sql_command_flags[SQLCOM_REFRESH_MATERIALIZED_VIEW]=
+  sql_command_flags[SQLCOM_ALTER_MATERIALIZED_VIEW]=
+                                            CF_CHANGES_DATA | CF_AUTO_COMMIT_TRANS |
+                                            CF_REEXECUTION_FRAGILE |
+                                            CF_SCHEMA_CHANGE | CF_HA_CLOSE |
+                                            CF_FORCE_ORIGINAL_BINLOG_FORMAT |
+                                            CF_DISALLOW_IN_RO_TRANS;
   sql_command_flags[SQLCOM_CREATE_TRIGGER]= CF_CHANGES_DATA | CF_AUTO_COMMIT_TRANS;
   sql_command_flags[SQLCOM_DROP_TRIGGER]=   CF_CHANGES_DATA | CF_AUTO_COMMIT_TRANS;
   sql_command_flags[SQLCOM_CREATE_EVENT]=   CF_CHANGES_DATA | CF_AUTO_COMMIT_TRANS;
@@ -5954,6 +5967,10 @@ mysql_execute_command(THD *thd, bool is_called_from_prepared_stmt)
   case SQLCOM_REVOKE:
   case SQLCOM_GRANT:
   case SQLCOM_BACKUP_SERVER:
+  case SQLCOM_CREATE_MATERIALIZED_VIEW:
+  case SQLCOM_DROP_MATERIALIZED_VIEW:
+  case SQLCOM_REFRESH_MATERIALIZED_VIEW:
+  case SQLCOM_ALTER_MATERIALIZED_VIEW:
     if (thd->variables.option_bits & OPTION_IF_EXISTS)
       lex->create_info.set(DDL_options_st::OPT_IF_EXISTS);
     DBUG_ASSERT(lex->m_sql_cmd != NULL);

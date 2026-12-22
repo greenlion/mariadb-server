@@ -25,6 +25,7 @@
 #include "sql_parse.h"                          // parse_sql
 #include "parse_file.h"
 #include "sp.h"
+#include "sql_mview.h"
 #include "sql_base.h"
 #include "sql_show.h"                     // append_definer, append_identifier
 #include "sql_table.h"                    // build_table_filename,
@@ -625,6 +626,10 @@ bool mysql_create_or_drop_trigger(THD *thd, TABLE_LIST *tables, bool create)
     tables->table->use_all_columns();
   }
   table= tables->table;
+
+  /* The internal statements must not run code of users */
+  if (create && mview_check_table_change(thd, table->s))
+    goto end;
 
 #ifdef WITH_WSREP
   /* Resolve should we replicate creation of the trigger.

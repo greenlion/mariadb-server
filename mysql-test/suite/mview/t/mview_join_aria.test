@@ -1,0 +1,5 @@
+--echo #
+--echo # Join materialized views, stored in Aria
+--echo #
+--let $mv_engine = Aria
+--source suite/mview/include/mview_join_engine.inc

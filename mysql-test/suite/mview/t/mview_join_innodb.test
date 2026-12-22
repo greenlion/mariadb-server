@@ -1,0 +1,6 @@
+--echo #
+--echo # Join materialized views, stored in InnoDB
+--echo #
+--source include/have_innodb.inc
+--let $mv_engine = InnoDB
+--source suite/mview/include/mview_join_engine.inc

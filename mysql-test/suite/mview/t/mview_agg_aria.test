@@ -1,0 +1,6 @@
+--echo #
+--echo # Aggregate materialized views, stored in Aria
+--echo #
+--source include/have_log_bin.inc
+--let $mv_engine = Aria
+--source suite/mview/include/mview_agg_engine.inc

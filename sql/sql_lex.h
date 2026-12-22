@@ -1581,6 +1581,7 @@ public:
   bool setup_ref_array(THD *thd, uint order_group_num);
   uint get_cardinality_of_ref_ptrs_slice(uint order_group_num_arg);
   void print(THD *thd, String *str, enum_query_type query_type);
+  void print_from(THD *thd, String *str, enum_query_type query_type);
   void print_lock_type(String *str);
   void print_hints(THD *thd, String *hint_str);
   void print_item_list(THD *thd, String *str, enum_query_type query_type);
@@ -3586,6 +3587,7 @@ public:
   Account_options account_options;
 
   Table_type table_type;                        /* Used for SHOW CREATE */
+  bool show_create_mview;             /* SHOW CREATE MATERIALIZED VIEW */
   List<LEX_USER>      users_list;
   List<Item>          *insert_list= nullptr,field_list,value_list,update_list;
   List<List_item>     many_values;
@@ -5104,6 +5106,12 @@ public:
   SELECT_LEX *exclude_not_first_select(SELECT_LEX *exclude);
   void check_automatic_up(enum sub_select_type type);
   bool create_or_alter_view_finalize(THD *thd, Table_ident *table_ident);
+  bool create_mview_start(DDL_options_st ddl, enum_view_suid suid);
+  bool create_mview_finalize(THD *thd, const LEX_CSTRING &engine,
+                             uint refresh_mode);
+  bool refresh_mview(THD *thd, Table_ident *table_ident);
+  bool alter_mview(THD *thd, Table_ident *table_ident, uint refresh_mode);
+  bool drop_mview(THD *thd, DDL_options_st ddl);
   bool add_alter_view(THD *thd, uint16 algorithm, enum_view_suid suid,
                       Table_ident *table_ident);
   bool add_create_view(THD *thd, DDL_options_st ddl,

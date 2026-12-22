@@ -33409,6 +33409,15 @@ void st_select_lex::print_lock_type(String *str)
 }
 
 
+/** Print the joined tables of the FROM clause, without the keyword */
+
+void st_select_lex::print_from(THD *thd, String *str,
+                               enum_query_type query_type)
+{
+  print_join(thd, 0, str, &top_join_list, query_type);
+}
+
+
 void st_select_lex::print(THD *thd, String *str, enum_query_type query_type)
 {
   DBUG_ASSERT(thd);

@@ -1,0 +1,7 @@
+--echo #
+--echo # Aggregate materialized views, stored in InnoDB
+--echo #
+--source include/have_innodb.inc
+--source include/have_log_bin.inc
+--let $mv_engine = InnoDB
+--source suite/mview/include/mview_agg_engine.inc

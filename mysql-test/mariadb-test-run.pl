@@ -178,6 +178,7 @@ our $multiconfig = $ENV{'MTR_VS_CONFIG'};
 
 my @DEFAULT_SUITES= qw(
     main-
+    mview-
     archive-
     atomic-
     backup-

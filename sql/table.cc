@@ -39,6 +39,7 @@
 #include "sql_statistics.h"
 #include "discover.h"
 #include "mdl.h"                 // MDL_wait_for_graph_visitor
+#include "sql_mview.h"
 #include "sql_view.h"
 #include "rpl_filter.h"
 #include "sql_cte.h"
@@ -87,6 +88,7 @@ struct extra2_fields
   LEX_CUSTRING field_data_type_info;
   LEX_CUSTRING without_overlaps;
   LEX_CUSTRING index_flags;
+  LEX_CUSTRING mview;
   void reset()
   { bzero((void*)this, sizeof(*this)); }
 };
@@ -1725,6 +1727,10 @@ bool read_extra2(const uchar *frm_image, size_t len, extra2_fields *fields)
         case EXTRA2_INDEX_FLAGS:
           fail= read_extra2_section_once(extra2, length, &fields->index_flags);
           break;
+        case EXTRA2_MVIEW:
+          fail= read_extra2_section_once(extra2, length, &fields->mview) ||
+                length < MVIEW_FRM_HEADER_SIZE;
+          break;
         default:
           /* abort frm parsing if it's an unknown but important extra2 value */
           if (type >= EXTRA2_ENGINE_IMPORTANT)
@@ -1973,6 +1979,15 @@ int TABLE_SHARE::init_from_binary_frm_image(THD *thd, bool write,
                                                        extra2.version.length);
   if (!tabledef_version.str)
     goto err;
+
+  if (extra2.mview.str)
+  {
+    mview_def.length= extra2.mview.length;
+    if (!(mview_def.str= (uchar*) memdup_root(&mem_root, extra2.mview.str,
+                                              extra2.mview.length)))
+      goto err;
+    mview_kind= mview_def.str[0];
+  }
 
   /* remember but delay parsing until we have read fields and keys */
   options= extra2.options;

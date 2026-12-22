@@ -26,6 +26,7 @@
 #include "sql_table.h"
 #include "sql_parse.h"                        // test_if_data_home_dir
 #include "sql_cache.h"                          // query_cache_*
+#include "sql_mview.h"
 #include "sql_base.h"   // lock_table_names
 #include "lock.h"       // mysql_unlock_tables
 #include "strfunc.h"    // find_type2, find_set
@@ -1340,6 +1341,14 @@ bool mysql_rm_table(THD *thd,TABLE_LIST *tables, bool if_exists,
         }
       }
     }
+    /* Before anything is dropped: it would not come back */
+    for (table= tables; table; table= table->next_local)
+    {
+      if (!is_temporary_table(table) &&
+          mview_check_table_drop(thd, table->db, table->table_name))
+        DBUG_RETURN(true);
+    }
+
     /* We remove statistics for table last, after we have the DDL lock */
     for (table= tables; table; table= table->next_local)
     {
@@ -5203,6 +5212,8 @@ int create_table_impl(THD *thd,
       }
       if (options.or_replace())
       {
+        if (mview_check_table_change(thd, db, table_name))
+          goto err;
         bool use_drop_table= (db_type == view_pseudo_hton ||
                               (db_type->flags & HTON_EXPENSIVE_RENAME) ||
                               thd->slave_thread || !ddl_log_state_create ||
@@ -5732,6 +5743,7 @@ bool mysql_create_table(THD *thd, TABLE_LIST *create_table,
   bzero(&ddl_log_state_rm, sizeof(ddl_log_state_rm));
   create_info->ddl_log_state_create= &ddl_log_state_create;
   create_info->ddl_log_state_rm= &ddl_log_state_rm;
+  create_info->mview_def= thd->mview_create_def;
 
   /* Copy temporarily the statement flags to thd for lock_table_names() */
   save_thd_create_info_options= thd->lex->create_info.options;
@@ -11396,6 +11408,17 @@ bool mysql_alter_table(THD *thd, const LEX_CSTRING *new_db,
 #endif
 
   DEBUG_SYNC(thd, "alter_table_after_open_tables");
+
+  if (table->s->mview_kind)
+  {
+    /* Only a rebuild that keeps everything as it is, such as OPTIMIZE */
+    const bool rebuild= create_info->recreate_identical_table ||
+                        (alter_info->flags == ALTER_RECREATE &&
+                         !create_info->used_fields);
+    if (!rebuild && mview_check_table_change(thd, table->s))
+      DBUG_RETURN(true);
+    create_info->mview_def= table->s->mview_def;
+  }
 
   if (table->versioned())
   {
