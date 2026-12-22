@@ -1872,13 +1872,14 @@ bool finish(THD *thd)
 }
 
 /**
-  Refuse a view that this server could never maintain. A replica accepts it:
-  how the binary log of the primary is stored does not matter to it.
+  Refuse a view that this server could never maintain. A replica and
+  the output of mariadb-binlog accept it: how the server of the statement
+  stores its binary log does not matter here.
 */
 bool check_refresh_mode(THD *thd, Mview_refresh_mode mode)
 {
   if (mode != Mview_refresh_mode::SYNCHRONOUS || !opt_binlog_engine_hton ||
-      thd->slave_thread)
+      thd->slave_thread || thd->variables.pseudo_slave_mode)
     return false;
   my_error(ER_MVIEW_BINLOG_IN_ENGINE, MYF(0));
   return true;

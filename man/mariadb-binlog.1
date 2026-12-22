@@ -561,6 +561,12 @@ SET
 statement is ineffective unless you have the
 SUPER
 privilege\&.
+.sp
+A server cannot maintain materialized views from changes that are not in its binary log\&. The output ends with a
+REFRESH MATERIALIZED VIEW
+statement for each
+REFRESH SYNCHRONOUS
+view that its statements created\&. Other views that read the changed tables must be refreshed by hand\&.
 .RE
 .sp
 .RS 4
@@ -663,6 +669,21 @@ Get the binary log from the MariaDB server on the given host\&.
 Prepare local temporary files for
 LOAD DATA INFILE
 in the specified directory\&.
+.RE
+.sp
+.RS 4
+.ie n \{\
+\h'-04'\(bu\h'+03'\c
+.\}
+.el \{\
+.sp -1
+.IP \(bu 2.3
+.\}
+.\" mariadb-binlog: materialized-views option
+.\" materialized-views option: mariadb-binlog
+\fB\-\-materialized\-views\fR
+.sp
+Print the statements that create, alter, refresh and drop materialized views\&. Defaults to on; use \fB\-\-skip\-materialized\-views\fR if the output is for a server without materialized views\&.
 .RE
 .sp
 .RS 4

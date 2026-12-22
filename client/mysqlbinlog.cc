@@ -59,6 +59,8 @@
 #include "mysqld.h"
 
 #include <algorithm>
+#include <map>
+#include "mview_statement.h"
 
 #define my_net_write ma_net_write
 #define net_flush ma_net_flush
@@ -109,6 +111,13 @@ const char *current_dbug_option= default_dbug_option;
 static const char *load_groups[]=
 { "mysqlbinlog", "mariadb-binlog", "client", "client-server", "client-mariadb",
   0 };
+
+static my_bool opt_materialized_views= TRUE;
+/**
+  The REFRESH SYNCHRONOUS views that the printed statements leave behind,
+  and the character set of their names
+*/
+static std::map<Mview_statement::Name, uint> synchronous_views;
 
 void error(const char *format, ...) ATTRIBUTE_FORMAT(printf, 1, 2);
 static void warning(const char *format, ...) ATTRIBUTE_FORMAT(printf, 1, 2);
@@ -955,6 +964,92 @@ static inline my_bool is_server_id_excluded(uint32 server_id)
 }
 
 /**
+  Look for a statement of a materialized view
+
+  @retval true  the statement shall not be printed
+*/
+
+static bool process_mview_statement(const Query_log_event *ev)
+{
+  if (opt_materialized_views && !disable_log_bin)
+    return false;                               // print it, and that is all
+
+  CHARSET_INFO *cs= NULL;
+  if (ev->charset_inited)
+    cs= get_charset(uint2korr(ev->charset), MYF(0));
+  const Mview_statement stmt(ev->query, ev->q_len,
+                             cs ? cs : &my_charset_utf8mb4_general_ci);
+  if (!opt_materialized_views)
+    return stmt.is_mview();
+
+  size_t length;
+  const char *db= ev->db ? binlog_filter->get_rewrite_db(ev->db, &length) : "";
+  for (Mview_statement::Name name : stmt.names)
+  {
+    if (stmt.kind == Mview_statement::DROP_DATABASE)
+    {
+      for (auto it= synchronous_views.begin(); it != synchronous_views.end(); )
+      {
+        if (it->first.first == name.second)
+          it= synchronous_views.erase(it);
+        else
+          ++it;
+      }
+      continue;
+    }
+    if (name.first.empty())
+      name.first= db;
+    switch (stmt.kind) {
+    case Mview_statement::CREATE:
+    case Mview_statement::ALTER:
+      if (stmt.synchronous)
+      {
+        synchronous_views[name]= ev->charset_inited ? uint2korr(ev->charset) :
+                                                      0;
+        break;
+      }
+      /* fall through */
+    case Mview_statement::DROP:
+      synchronous_views.erase(name);
+      break;
+    default:
+      break;
+    }
+  }
+  return false;
+}
+
+
+/**
+  The server does not see the changes of the output in its binary log: views
+  that it would maintain from there are refreshed.
+*/
+
+static void print_mview_refreshes()
+{
+  if (synchronous_views.empty())
+    return;
+  fprintf(result_file, "# The changes are not in the binary log of the server: "
+          "refresh the materialized views\n");
+  for (const auto &view : synchronous_views)
+  {
+    std::string name;
+    for (const std::string *part : {&view.first.first, &view.first.second})
+    {
+      name+= name.empty() ? "`" : ".`";
+      for (char c : *part)
+        name.append(c == '`' ? 2 : 1, c);
+      name+= "`";
+    }
+    if (view.second)
+      fprintf(result_file, "SET @@session.character_set_client=%u;\n",
+              view.second);
+    fprintf(result_file, "REFRESH MATERIALIZED VIEW %s;\n", name.c_str());
+  }
+}
+
+
+/**
   Print the given event, and either delete it or delegate the deletion
   to someone else.
 
@@ -1188,7 +1283,7 @@ Exit_status process_event(PRINT_EVENT_INFO *print_event_info, Log_event *ev,
       Query_log_event *qe= (Query_log_event*)ev;
       if (!qe->is_trans_keyword(print_event_info->is_xa_trans()))
       {
-        if (shall_skip_database(qe->db))
+        if (shall_skip_database(qe->db) || process_mview_statement(qe))
           goto end;
       }
       else
@@ -2180,13 +2275,20 @@ static struct my_option my_options[] =
     "enabled --to-last-log and are sending the output to the same MariaDB server. "
     "This way you could avoid an endless loop. You would also like to use it "
     "when restoring after a crash to avoid duplication of the statements you "
-    "already have. NOTE: you will need a SUPER privilege to use this option.",
+    "already have. The output refreshes the synchronous materialized views that "
+    "it creates; refresh others that read the changed tables yourself. "
+    "NOTE: you will need a SUPER privilege to use this option.",
    &disable_log_bin, &disable_log_bin, 0, GET_BOOL,
    NO_ARG, 0, 0, 0, 0, 0, 0},
   {"convert-engine-binlog", 0,
    "Convert InnoDB based engine binlog files to legacy binlog files.",
    &opt_convert_engine_binlog, &opt_convert_engine_binlog, 0,
    GET_BOOL, NO_ARG, 0, 0, 0, 0, 0, 0},
+  {"materialized-views", 0,
+   "Print the statements that create, alter, refresh and drop materialized "
+   "views. Disable it for a server without materialized views.",
+   &opt_materialized_views, &opt_materialized_views, 0,
+   GET_BOOL, NO_ARG, 1, 0, 0, 0, 0, 0},
   {"max-binlog-size", 0,
    "Maximum size of converted legacy binlog files.",
    &opt_max_binlog_size, &opt_max_binlog_size, 0, GET_ULL, REQUIRED_ARG,
@@ -4472,6 +4574,8 @@ int main(int argc, char** argv)
     fprintf(result_file,
             "# End of log file\nROLLBACK /* added by mysqlbinlog */;\n"
             "SET COMPLETION_TYPE=@OLD_COMPLETION_TYPE;\n");
+    if (disable_log_bin && !opt_flashback)
+      print_mview_refreshes();
     if (disable_log_bin)
       fprintf(result_file, "SET SQL_LOG_BIN=@OLD_SQL_LOG_BIN;\n");
 

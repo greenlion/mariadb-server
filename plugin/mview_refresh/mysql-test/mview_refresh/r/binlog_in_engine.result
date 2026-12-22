@@ -13,6 +13,15 @@ ERROR HY000: REFRESH SYNCHRONOUS needs a binary log in files, but --binlog-stora
 CREATE MATERIALIZED VIEW v ENGINE=InnoDB REFRESH MANUAL AS SELECT id, v FROM t;
 ALTER MATERIALIZED VIEW v REFRESH SYNCHRONOUS;
 ERROR HY000: REFRESH SYNCHRONOUS needs a binary log in files, but --binlog-storage-engine is set; use REFRESH MANUAL
+# the output of mariadb-binlog is accepted, as by a replica
+SET pseudo_slave_mode= 1;
+CREATE MATERIALIZED VIEW w ENGINE=InnoDB REFRESH SYNCHRONOUS AS SELECT id, v FROM t;
+Warnings:
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the binary log is not in files (--binlog-storage-engine)
+SET pseudo_slave_mode= 0;
+Warnings:
+Warning	1231	Slave applier execution mode not active, statement ineffective.
+DROP MATERIALIZED VIEW w;
 INSERT INTO t VALUES (2, 2);
 SELECT * FROM v ORDER BY id;
 id	v

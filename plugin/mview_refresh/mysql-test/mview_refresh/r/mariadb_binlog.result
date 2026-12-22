@@ -1,0 +1,102 @@
+call mtr.add_suppression("MVIEW_REFRESH");
+#
+# mariadb-binlog and materialized views
+#
+RESET MASTER;
+CREATE DATABASE d1;
+CREATE DATABASE gone;
+USE d1;
+CREATE TABLE t (id INT PRIMARY KEY, g INT, v INT) ENGINE=InnoDB;
+INSERT INTO t VALUES (1,1,1),(2,1,2),(3,2,3);
+CREATE MATERIALIZED VIEW a ENGINE=InnoDB REFRESH SYNCHRONOUS AS SELECT g, COUNT(*) AS n, SUM(v) AS s FROM t GROUP BY g;
+/* comment; `x */ create materialized view if not exists j engine=InnoDB as select id, v AS `refresh` from t;
+CREATE MATERIALIZED VIEW man ENGINE=InnoDB REFRESH MANUAL AS SELECT id, v FROM t;
+CREATE MATERIALIZED VIEW later ENGINE=InnoDB REFRESH MANUAL AS SELECT id, v FROM t;
+CREATE MATERIALIZED VIEW no_more ENGINE=InnoDB AS SELECT id, v FROM t;
+CREATE MATERIALIZED VIEW dropped1 ENGINE=InnoDB AS SELECT id, v FROM t;
+CREATE MATERIALIZED VIEW dropped2 ENGINE=InnoDB AS SELECT id, v FROM t;
+SET STATEMENT sql_mode='ANSI_QUOTES' FOR CREATE MATERIALIZED VIEW `we``ird v` ENGINE=InnoDB AS SELECT id, v FROM t;
+CREATE MATERIALIZED VIEW gone.x ENGINE=InnoDB AS SELECT id FROM d1.t;
+SET NAMES latin1;
+CREATE MATERIALIZED VIEW `ä` ENGINE=InnoDB AS SELECT id, g FROM t;
+SET NAMES utf8mb4;
+USE test;
+ALTER MATERIALIZED VIEW d1.later REFRESH SYNCHRONOUS;
+ALTER MATERIALIZED VIEW d1.no_more REFRESH MANUAL;
+DROP MATERIALIZED VIEW IF EXISTS d1.dropped1, `d1` . `dropped2`;
+DROP DATABASE gone;
+INSERT INTO d1.t VALUES (4,2,4);
+UPDATE d1.t SET v= 10 WHERE id = 1;
+REFRESH MATERIALIZED VIEW d1.man;
+DELETE FROM d1.t WHERE id = 2;
+FLUSH BINARY LOGS;
+# everything is replayed, and the daemon maintains the views
+DROP DATABASE d1;
+d1.a: 2 rows, 0 missing, 0 extra
+SELECT * FROM d1.man ORDER BY id;
+id	v
+1	10
+2	2
+3	3
+4	4
+# without the binary log the output refreshes the views
+REFRESH MATERIALIZED VIEW d1.man
+# The changes are not in the binary log of the server: refresh the materialized views
+REFRESH MATERIALIZED VIEW `d1`.`a`;
+REFRESH MATERIALIZED VIEW `d1`.`j`;
+REFRESH MATERIALIZED VIEW `d1`.`later`;
+REFRESH MATERIALIZED VIEW `d1`.`we``ird v`;
+REFRESH MATERIALIZED VIEW `d1`.`ä`;
+DROP DATABASE d1;
+d1.a: 2 rows, 0 missing, 0 extra
+d1.j: 3 rows, 0 missing, 0 extra
+d1.later: 3 rows, 0 missing, 0 extra
+d1.`we``ird v`: 3 rows, 0 missing, 0 extra
+# a view with REFRESH MANUAL is left at its last REFRESH
+SELECT * FROM d1.man ORDER BY id;
+id	v
+1	10
+2	2
+3	3
+4	4
+# the daemon goes on from there
+INSERT INTO d1.t VALUES (5,3,5);
+UPDATE d1.t SET v= v + 1;
+d1.`we``ird v`: 4 rows, 0 missing, 0 extra
+d1.a: 3 rows, 0 missing, 0 extra
+SHOW GLOBAL STATUS LIKE 'Mview_refresh_stale_views';
+Variable_name	Value
+Mview_refresh_stale_views	0
+# --rewrite-db
+REFRESH MATERIALIZED VIEW d1.man
+REFRESH MATERIALIZED VIEW `d1`.`later`;
+REFRESH MATERIALIZED VIEW `d2`.`a`;
+REFRESH MATERIALIZED VIEW `d2`.`dropped1`;
+REFRESH MATERIALIZED VIEW `d2`.`dropped2`;
+REFRESH MATERIALIZED VIEW `d2`.`j`;
+REFRESH MATERIALIZED VIEW `d2`.`no_more`;
+REFRESH MATERIALIZED VIEW `d2`.`we``ird v`;
+REFRESH MATERIALIZED VIEW `d2`.`ä`;
+# --database
+REFRESH MATERIALIZED VIEW `d1`.`a`;
+REFRESH MATERIALIZED VIEW `d1`.`dropped1`;
+REFRESH MATERIALIZED VIEW `d1`.`dropped2`;
+REFRESH MATERIALIZED VIEW `d1`.`j`;
+REFRESH MATERIALIZED VIEW `d1`.`no_more`;
+REFRESH MATERIALIZED VIEW `d1`.`we``ird v`;
+REFRESH MATERIALIZED VIEW `d1`.`ä`;
+REFRESH MATERIALIZED VIEW `gone`.`x`;
+# --flashback has no statements and nothing to refresh
+# --skip-materialized-views: for servers without them
+DROP DATABASE d1;
+SHOW TABLES FROM d1;
+Tables_in_d1
+t
+SELECT * FROM d1.t ORDER BY id;
+id	g	v
+1	1	10
+3	2	3
+4	2	4
+# from a server
+6
+DROP DATABASE d1;

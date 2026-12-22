@@ -1,0 +1,93 @@
+--source include/have_innodb.inc
+--source include/have_binlog_format_row.inc
+call mtr.add_suppression("MVIEW_REFRESH");
+--echo #
+--echo # mariadb-binlog and materialized views
+--echo #
+RESET MASTER;
+CREATE DATABASE d1;
+CREATE DATABASE gone;
+USE d1;
+CREATE TABLE t (id INT PRIMARY KEY, g INT, v INT) ENGINE=InnoDB;
+INSERT INTO t VALUES (1,1,1),(2,1,2),(3,2,3);
+CREATE MATERIALIZED VIEW a ENGINE=InnoDB REFRESH SYNCHRONOUS AS SELECT g, COUNT(*) AS n, SUM(v) AS s FROM t GROUP BY g;
+/* comment; `x */ create materialized view if not exists j engine=InnoDB as select id, v AS `refresh` from t;
+CREATE MATERIALIZED VIEW man ENGINE=InnoDB REFRESH MANUAL AS SELECT id, v FROM t;
+CREATE MATERIALIZED VIEW later ENGINE=InnoDB REFRESH MANUAL AS SELECT id, v FROM t;
+CREATE MATERIALIZED VIEW no_more ENGINE=InnoDB AS SELECT id, v FROM t;
+CREATE MATERIALIZED VIEW dropped1 ENGINE=InnoDB AS SELECT id, v FROM t;
+CREATE MATERIALIZED VIEW dropped2 ENGINE=InnoDB AS SELECT id, v FROM t;
+SET STATEMENT sql_mode='ANSI_QUOTES' FOR CREATE MATERIALIZED VIEW `we``ird v` ENGINE=InnoDB AS SELECT id, v FROM t;
+CREATE MATERIALIZED VIEW gone.x ENGINE=InnoDB AS SELECT id FROM d1.t;
+SET NAMES latin1;
+CREATE MATERIALIZED VIEW `ä` ENGINE=InnoDB AS SELECT id, g FROM t;
+SET NAMES utf8mb4;
+USE test;
+ALTER MATERIALIZED VIEW d1.later REFRESH SYNCHRONOUS;
+ALTER MATERIALIZED VIEW d1.no_more REFRESH MANUAL;
+DROP MATERIALIZED VIEW IF EXISTS d1.dropped1, `d1` . `dropped2`;
+DROP DATABASE gone;
+INSERT INTO d1.t VALUES (4,2,4);
+UPDATE d1.t SET v= 10 WHERE id = 1;
+REFRESH MATERIALIZED VIEW d1.man;
+DELETE FROM d1.t WHERE id = 2;
+--let $a= SELECT g, COUNT(*) AS n, SUM(v) AS s FROM d1.t GROUP BY g
+FLUSH BINARY LOGS;
+--let $log= `SELECT CONCAT(@@datadir, 'master-bin.000001')`
+--let $out= $MYSQLTEST_VARDIR/tmp/mview_replay
+
+--echo # everything is replayed, and the daemon maintains the views
+--exec $MYSQL_BINLOG $log > $out.sql
+DROP DATABASE d1;
+--exec $MYSQL < $out.sql
+--let $mview= d1.a
+--let $mview_select= $a
+--source ../include/check.inc
+SELECT * FROM d1.man ORDER BY id;
+
+--echo # without the binary log the output refreshes the views
+--exec $MYSQL_BINLOG --disable-log-bin $log > $out.sql
+--exec grep "^REFRESH\|binary log of the server" $out.sql
+DROP DATABASE d1;
+--exec $MYSQL < $out.sql
+--source ../include/check.inc
+--let $mview= d1.j
+--let $mview_select= SELECT id, v AS `refresh` FROM d1.t
+--source ../include/check.inc
+--let $mview= d1.later
+--let $mview_select= SELECT id, v FROM d1.t
+--source ../include/check.inc
+--let $mview= d1.`we``ird v`
+--source ../include/check.inc
+--echo # a view with REFRESH MANUAL is left at its last REFRESH
+SELECT * FROM d1.man ORDER BY id;
+--echo # the daemon goes on from there
+INSERT INTO d1.t VALUES (5,3,5);
+UPDATE d1.t SET v= v + 1;
+--source ../include/check.inc
+--let $mview= d1.a
+--let $mview_select= $a
+--source ../include/check.inc
+SHOW GLOBAL STATUS LIKE 'Mview_refresh_stale_views';
+
+--echo # --rewrite-db
+--exec $MYSQL_BINLOG --disable-log-bin --rewrite-db='d1->d2' $log | grep "^REFRESH"
+--echo # --database
+--exec $MYSQL_BINLOG --disable-log-bin --database=d1 $log | grep "^REFRESH"
+--echo # --flashback has no statements and nothing to refresh
+--error 1
+--exec $MYSQL_BINLOG --disable-log-bin --flashback $log | grep "MATERIALIZED"
+
+--echo # --skip-materialized-views: for servers without them
+--exec $MYSQL_BINLOG --skip-materialized-views --disable-log-bin $log > $out.sql
+--error 1
+--exec grep -i "materialized" $out.sql
+DROP DATABASE d1;
+--exec $MYSQL < $out.sql
+SHOW TABLES FROM d1;
+SELECT * FROM d1.t ORDER BY id;
+
+--echo # from a server
+--exec $MYSQL_BINLOG --disable-log-bin --read-from-remote-server --user=root --host=127.0.0.1 --port=$MASTER_MYPORT master-bin.000001 | grep -c "^REFRESH"
+--remove_file $out.sql
+DROP DATABASE d1;
