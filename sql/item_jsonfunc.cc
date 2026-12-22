@@ -1826,6 +1826,205 @@ bool Item_func_json_contains::json_array_eq(json_engine_t *a, json_engine_t *b)
   return (loc_a.state == JST_ARRAY_END && loc_b.state == JST_ARRAY_END);
 }
 
+/*
+  A JSON number token, reduced to its exact value: the sign, the
+  significant digits D (no leading or trailing zeros) and the decimal
+  exponent E such that the value is 0.D * 10^E.
+
+  For example, 1.5, 15e-1 and 0.150e1 all have D = "15" and E = 1.
+*/
+struct Json_number
+{
+  /* Holds the token if it had to be converted to latin1 */
+  StringBuffer<64> buf;
+  /* true <=> the value is 0 (all other members are then unused) */
+  bool zero;
+  bool neg;
+  /* The first significant digit */
+  const char *first;
+  /* Number of significant digits; a '.' among them is not counted */
+  size_t n_digits;
+  /*
+    The exponent written after 'e', without its sign and leading zeros,
+    and how much the position of the first significant digit adds to it
+    (E = +-exponent + adj).
+  */
+  bool exp_neg;
+  const char *exp_str;
+  size_t exp_len;
+  longlong adj;
+  /* E, if the written exponent has at most 18 digits */
+  longlong exp;
+
+  bool parse(CHARSET_INFO *cs, const uchar *str, size_t len);
+  bool small_exp() const { return exp_len <= 18; }
+};
+
+
+/*
+  Reduce the number token str to its exact value. The token is valid
+  JSON: -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][-+]?[0-9]+)?
+
+  @return true on error (out of memory)
+*/
+bool Json_number::parse(CHARSET_INFO *cs, const uchar *str, size_t len)
+{
+  const char *s= (const char *) str;
+  if (cs->mbminlen > 1)
+  {
+    uint errors;
+    if (buf.copy(s, len, cs, &my_charset_latin1, &errors))
+      return true;
+    s= buf.ptr();
+    len= buf.length();
+  }
+  const char *end= s + len, *p= s;
+
+  neg= p < end && *p == '-';
+  if (neg)
+    p++;
+
+  first= NULL;
+  n_digits= 0;
+  adj= 0;
+  /* Digits from the first significant one, up to the current one */
+  size_t seen= 0;
+
+  /* Integer part */
+  const char *int_start= p;
+  for (; p < end && my_isdigit(&my_charset_latin1, *p); p++)
+  {
+    if (first)
+      seen++;
+    if (*p != '0')
+    {
+      if (!first)
+      {
+        first= p;
+        seen= 1;
+      }
+      n_digits= seen;
+    }
+  }
+  size_t int_len= (size_t) (p - int_start);
+  if (first)
+    adj= (longlong) (int_len - (size_t) (first - int_start));
+
+  /* Fraction */
+  if (p < end && *p == '.')
+  {
+    p++;
+    for (size_t pos= 1; p < end && my_isdigit(&my_charset_latin1, *p);
+         p++, pos++)
+    {
+      if (first)
+        seen++;
+      if (*p != '0')
+      {
+        if (!first)
+        {
+          first= p;
+          seen= 1;
+          adj= -(longlong) (pos - 1);
+        }
+        n_digits= seen;
+      }
+    }
+  }
+
+  zero= !first;
+  if (zero)
+    return false;
+
+  /* Exponent */
+  exp_neg= false;
+  exp_str= p;
+  exp_len= 0;
+  if (p < end && (*p == 'e' || *p == 'E'))
+  {
+    p++;
+    if (p < end && (*p == '-' || *p == '+'))
+      exp_neg= *p++ == '-';
+    while (p < end && *p == '0')
+      p++;
+    exp_str= p;
+    exp_len= (size_t) (end - p);
+  }
+
+  if (small_exp())
+  {
+    longlong e= 0;
+    for (size_t i= 0; i < exp_len; i++)
+      e= e * 10 + (exp_str[i] - '0');
+    /* |e| < 10^18 and |adj| < len: no overflow */
+    exp= (exp_neg ? -e : e) + adj;
+  }
+  return false;
+}
+
+
+/*
+  Compare two JSON numbers for equality: they are equal if and only if
+  their values are equal (see MDEV-42978). For example, 1, 1.0, 1e0 and
+  10e-1 are equal; 0.1 and 0.10000000000000001 are not, though they are
+  the same double, and neither are 9223372036854775807 and
+  9223372036854775808.
+
+  The values are compared exactly from the text, without converting them
+  to doubles, so numbers of any size compare correctly, including
+  numbers too big or too small for a double. The only exception is an
+  exponent written with more than 18 digits: then two numbers are only
+  equal if they are written with the same exponent and the same digits
+  before the exponent, up to leading and trailing zeros.
+
+  Numbers with equal values have the same value as doubles (my_strtod()
+  rounds the value, whatever way it is written), which is what the JSON
+  array index stores (see json_index_encode_token() in sql/index/json.cc).
+  So an index lookup finds all matching rows; rows it finds that do not
+  match are filtered out by the WHERE condition.
+*/
+static bool json_number_eq(const Json_number &a, const Json_number &b)
+{
+  if (a.zero || b.zero)
+    return a.zero && b.zero;
+  if (a.neg != b.neg || a.n_digits != b.n_digits)
+    return false;
+
+  if (a.small_exp() && b.small_exp())
+  {
+    if (a.exp != b.exp)
+      return false;
+  }
+  else if (a.small_exp() || b.small_exp() ||
+           a.exp_neg != b.exp_neg || a.adj != b.adj ||
+           a.exp_len != b.exp_len ||
+           memcmp(a.exp_str, b.exp_str, a.exp_len))
+    return false;
+
+  /* Compare the significant digits, skipping the '.' */
+  const char *pa= a.first, *pb= b.first;
+  for (size_t i= 0; i < a.n_digits; i++, pa++, pb++)
+  {
+    if (*pa == '.')
+      pa++;
+    if (*pb == '.')
+      pb++;
+    if (*pa != *pb)
+      return false;
+  }
+  return true;
+}
+
+
+static bool json_number_eq(json_engine_t *a, json_engine_t *b)
+{
+  Json_number na, nb;
+  return !na.parse(a->s.cs, a->value, a->value_len) &&
+         !nb.parse(b->s.cs, b->value, b->value_len) &&
+         json_number_eq(na, nb);
+}
+
+
 bool Item_func_json_contains::json_value_eq(json_engine_t *a, json_engine_t *b)
 {
   if (a->value_type != b->value_type)
@@ -1838,14 +2037,7 @@ bool Item_func_json_contains::json_value_eq(json_engine_t *a, json_engine_t *b)
                                a->value, a->value_len, a->value_escaped,
                                b->value, b->value_len, b->value_escaped) == 0;
   case JSON_VALUE_NUMBER:
-  {
-    double d_a, d_b;
-    char *end;
-    int err;
-    d_a= a->s.cs->strntod((char *) a->value, a->value_len, &end, &err);
-    d_b= b->s.cs->strntod((char *) b->value, b->value_len, &end, &err);
-    return (fabs(d_a - d_b) < 1e-12);
-  }
+    return json_number_eq(a, b);
   case JSON_VALUE_ARRAY:
     return json_array_eq(a, b);
   case JSON_VALUE_OBJECT:
@@ -1994,21 +2186,8 @@ int Item_func_json_contains::check_contains(json_engine_t *js,
                                value->value, value->value_len,
                                value->value_escaped) == 0;
   case JSON_VALUE_NUMBER:
-    if (value->value_type == JSON_VALUE_NUMBER)
-    {
-      double d_j, d_v;
-      char *end;
-      int err;
-
-      d_j= js->s.cs->strntod((char *) js->value, js->value_len, &end, &err);;
-      d_v= value->s.cs->strntod((char *) value->value, value->value_len, &end, &err);;
-
-      return (fabs(d_j - d_v) < 1e-12);
-    }
-    else
-    {
-      return FALSE;
-    }
+    return value->value_type == JSON_VALUE_NUMBER &&
+           json_number_eq(js, value);
   default:
     break;
   }
@@ -5380,17 +5559,7 @@ static bool json_find_overlap_with_scalar(json_engine_t *js, json_engine_t *valu
     if (js->value_type == value->value_type)
     {
       if (js->value_type == JSON_VALUE_NUMBER)
-      {
-        double d_j, d_v;
-        char *end;
-        int err;
-
-        d_j= js->s.cs->strntod((char *) js->value, js->value_len, &end, &err);
-        d_v= value->s.cs->strntod((char *) value->value, value->value_len,
-                                   &end, &err);
-
-        return (fabs(d_j - d_v) < 1e-12);
-      }
+        return json_number_eq(js, value);
       else if (js->value_type == JSON_VALUE_STRING)
       {
         return json_string_compare(js->s.cs,
