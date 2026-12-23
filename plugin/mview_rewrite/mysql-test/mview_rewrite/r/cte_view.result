@@ -1,0 +1,161 @@
+SET default_storage_engine=InnoDB;
+#
+# MVIEW_REWRITE and views with common table expressions and derived tables:
+# a statement that is the query of such a view reads the view. The query of
+# a common table expression or a derived table of another statement reads
+# the hidden view of the same query. Every statement is run with and without
+# the plugin and must give the same rows.
+#
+CREATE TABLE sales (id INT PRIMARY KEY, item INT NOT NULL, store INT NOT NULL, qty INT NOT NULL, price DECIMAL(10,2) NOT NULL);
+INSERT INTO sales
+WITH RECURSIVE s (k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM s WHERE k < 300)
+SELECT k, k % 17, k % 5, 1 + k % 7, (k * 13 % 90) + 0.50 FROM s;
+SET SESSION mview_rewrite_use_manual_views = ON;
+CREATE MATERIALIZED VIEW mv_pairs REFRESH MANUAL AS WITH q AS (SELECT item, SUM(qty) AS total, COUNT(*) AS n FROM sales GROUP BY item) SELECT q1.item, q1.total, q2.item, q2.n FROM q q1, q q2 WHERE q1.item = q2.item + 1 AND q1.total > 60;
+Warnings:
+Note	1060	Column 3 of the materialized view is named 'item_2': its name is the name of an earlier column
+SHOW COLUMNS FROM mv_pairs;
+Field	Type	Null	Key	Default	Extra
+item	int(11)	YES		NULL	
+total	decimal(32,0)	YES		NULL	
+item_2	int(11)	YES		NULL	
+n	bigint(21)	YES		NULL	
+mv$pk0_0	int(11)	YES	MUL	NULL	INVISIBLE
+mv$pk1_0	int(11)	YES	MUL	NULL	INVISIBLE
+mv$row_id	bigint(20) unsigned	NO	PRI	NULL	auto_increment, INVISIBLE
+#
+# The statement is the query of the view: its columns have the names of the
+# statement
+#
+WITH q AS (SELECT item, SUM(qty) AS total, COUNT(*) AS n FROM sales GROUP BY item) SELECT q1.item, q1.total, q2.item, q2.n FROM q q1, q q2 WHERE q1.item = q2.item + 1 AND q1.total > 60;
+# rewritten: SELECT `item` AS `item`, `total` AS `total`, `item_2` AS `item`, `n` AS `n` FROM `test`.`mv_pairs`
+# white space, comments and the letter case of reserved words do not matter
+with q as (select item,   sum(qty) as total, COUNT(*) AS n /* rows */ from sales group by item)   SELECT q1.item, q1.total, q2.item, q2.n FROM q q1, q q2   WHERE q1.item = q2.item + 1 AND q1.total > 60;
+# rewritten: SELECT `item` AS `item`, `total` AS `total`, `item_2` AS `item`, `n` AS `n` FROM `test`.`mv_pairs`
+# EXPLAIN shows the view
+EXPLAIN WITH q AS (SELECT item, SUM(qty) AS total, COUNT(*) AS n FROM sales GROUP BY item) SELECT q1.item, q1.total, q2.item, q2.n FROM q q1, q q2 WHERE q1.item = q2.item + 1 AND q1.total > 60;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	mv_pairs	ALL	NULL	NULL	NULL	NULL	#	
+Warnings:
+Note	4294	The query is answered from materialized views: EXPLAIN SELECT `item` AS `item`, `total` AS `total`, `item_2` AS `item`, `n` AS `n` FROM `test`.`mv_pairs`
+EXPLAIN EXTENDED WITH q AS (SELECT item, SUM(qty) AS total, COUNT(*) AS n FROM sales GROUP BY item) SELECT q1.item, q1.total, q2.item, q2.n FROM q q1, q q2 WHERE q1.item = q2.item + 1 AND q1.total > 60;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	mv_pairs	ALL	NULL	NULL	NULL	NULL	#	#	
+Warnings:
+Note	4294	The query is answered from materialized views: EXPLAIN EXTENDED SELECT `item` AS `item`, `total` AS `total`, `item_2` AS `item`, `n` AS `n` FROM `test`.`mv_pairs`
+Note	1003	select `test`.`mv_pairs`.`item` AS `item`,`test`.`mv_pairs`.`total` AS `total`,`test`.`mv_pairs`.`item_2` AS `item`,`test`.`mv_pairs`.`n` AS `n` from `test`.`mv_pairs`
+# another constant; other names
+WITH q AS (SELECT item, SUM(qty) AS total, COUNT(*) AS n FROM sales GROUP BY item) SELECT q1.item, q1.total, q2.item, q2.n FROM q q1, q q2 WHERE q1.item = q2.item + 1 AND q1.total > 61;
+# rewritten: WITH q AS (SELECT `mv_pairs$mv_d1`.`mv$g0` AS `item`, `mv_pairs$mv_d1`.`mv$s1` AS `total`, `mv_pairs$mv_d1`.`mv$count` AS `n` FROM `test`.`mv_pairs$mv_d1` `mv_pairs$mv_d1`) SELECT q1.item, q1.total, q2.item, q2.n FROM q q1, q q2 WHERE q1.item = q2.item + 1 AND q1.total > 61
+WITH q AS (SELECT item, SUM(qty) AS total, COUNT(*) AS n FROM sales GROUP BY item) SELECT q1.item, q1.total, q2.item, q2.n AS N FROM q q1, q q2 WHERE q1.item = q2.item + 1 AND q1.total > 60;
+# rewritten: WITH q AS (SELECT `mv_pairs$mv_d1`.`mv$g0` AS `item`, `mv_pairs$mv_d1`.`mv$s1` AS `total`, `mv_pairs$mv_d1`.`mv$count` AS `n` FROM `test`.`mv_pairs$mv_d1` `mv_pairs$mv_d1`) SELECT q1.item, q1.total, q2.item, q2.n AS N FROM q q1, q q2 WHERE q1.item = q2.item + 1 AND q1.total > 60
+#
+# The hidden view in other statements
+#
+WITH q AS (SELECT item, SUM(qty) AS total, COUNT(*) AS n FROM sales GROUP BY item) SELECT item, total FROM q WHERE n > 17 ORDER BY item;
+# rewritten: WITH q AS (SELECT `mv_pairs$mv_d1`.`mv$g0` AS `item`, `mv_pairs$mv_d1`.`mv$s1` AS `total`, `mv_pairs$mv_d1`.`mv$count` AS `n` FROM `test`.`mv_pairs$mv_d1` `mv_pairs$mv_d1`) SELECT item, total FROM q WHERE n > 17 ORDER BY item
+SELECT d.item, d.total / d.n AS average FROM (SELECT item, SUM(qty) AS total, COUNT(*) AS n FROM sales GROUP BY item) d WHERE d.item < 6 ORDER BY 1;
+# rewritten: SELECT d.item, d.total / d.n AS average FROM (SELECT `mv_pairs$mv_d1`.`mv$g0` AS `item`, `mv_pairs$mv_d1`.`mv$s1` AS `total`, `mv_pairs$mv_d1`.`mv$count` AS `n` FROM `test`.`mv_pairs$mv_d1` `mv_pairs$mv_d1`) d WHERE d.item < 6 ORDER BY 1
+SELECT item, COUNT(*) AS n FROM sales WHERE item IN (1, 2, 3) GROUP BY item ORDER BY item;
+# rewritten: SELECT `mv_pairs$mv_d1`.`mv$g0` AS `item`, `mv_pairs$mv_d1`.`mv$count` AS `n` FROM `test`.`mv_pairs$mv_d1` `mv_pairs$mv_d1` WHERE (`mv_pairs$mv_d1`.`mv$g0` in (1,2,3)) ORDER BY `mv_pairs$mv_d1`.`mv$g0`
+#
+# The same text, but not the same query
+#
+SET SESSION mview_rewrite_trace = ON;
+# another default schema
+CREATE DATABASE other_db;
+CREATE TABLE other_db.sales LIKE sales;
+INSERT INTO other_db.sales SELECT * FROM sales WHERE id < 200;
+USE other_db;
+WITH q AS (SELECT item, SUM(qty) AS total, COUNT(*) AS n FROM sales GROUP BY item) SELECT q1.item, q1.total, q2.item, q2.n FROM q q1, q q2 WHERE q1.item = q2.item + 1 AND q1.total > 60;
+SHOW WARNINGS;
+Level	Code	Message
+Note	1105	mview_rewrite: no materialized view has a table of the query
+USE test;
+DROP DATABASE other_db;
+# another sql_mode
+SET sql_mode= 'STRICT_ALL_TABLES';
+WITH q AS (SELECT item, SUM(qty) AS total, COUNT(*) AS n FROM sales GROUP BY item) SELECT q1.item, q1.total, q2.item, q2.n FROM q q1, q q2 WHERE q1.item = q2.item + 1 AND q1.total > 60;
+SHOW WARNINGS;
+Level	Code	Message
+Note	1105	mview_rewrite: `test`.`mv_pairs`: the statement has the text of its query, but another default schema, sql_mode or character set
+Note	1105	mview_rewrite: the query is not used: WITH
+Note	1105	mview_rewrite: query at character 11: view `test`.`mv_pairs$mv_d1`: matches: SELECT `mv_pairs$mv_d1`.`mv$g0` AS `item`, `mv_pairs$mv_d1`.`mv$s1` AS `total`, `mv_pairs$mv_d1`.`mv$count` AS `n` FROM `test`.`mv_pairs$mv_d1` `mv_pairs$mv_d1`
+Note	4294	The query is answered from materialized views: WITH q AS (SELECT `mv_pairs$mv_d1`.`mv$g0` AS `item`, `mv_pairs$mv_d1`.`mv$s1` AS `total`, `mv_pairs$mv_d1`.`mv$count` AS `n` FROM `test`.`mv_pairs$mv_d1` `mv_pairs$mv_d1`) SELECT q1.item, q1.total, q2.item, q2.n FROM q q1, q q2 WHERE q1.item = q2.item + 1 AND q1.total > 60
+SET sql_mode= DEFAULT;
+# a temporary table with the name of the base table
+CREATE TEMPORARY TABLE sales (item INT, qty INT);
+INSERT INTO sales VALUES (1, 100), (2, 200);
+WITH q AS (SELECT item, SUM(qty) AS total, COUNT(*) AS n FROM sales GROUP BY item) SELECT q1.item, q1.total, q2.item, q2.n FROM q q1, q q2 WHERE q1.item = q2.item + 1 AND q1.total > 60;
+item	total	item	n
+2	200	1	1
+Warnings:
+Note	1105	mview_rewrite: `test`.`mv_pairs`: the session has a temporary table with the name of `test`.`sales`
+Note	1105	mview_rewrite: query at character 11: the query is not used: temporary tables
+Note	1105	mview_rewrite: the query is not used: WITH
+SHOW WARNINGS;
+Level	Code	Message
+Note	1105	mview_rewrite: `test`.`mv_pairs`: the session has a temporary table with the name of `test`.`sales`
+Note	1105	mview_rewrite: the query is not used: WITH
+Note	1105	mview_rewrite: query at character 11: the query is not used: temporary tables
+DROP TEMPORARY TABLE sales;
+# no privilege on the view; on the base table
+CREATE USER mvr_user@localhost;
+GRANT SELECT ON test.sales TO mvr_user@localhost;
+connect  limited, localhost, mvr_user,, test;
+SET SESSION mview_rewrite_trace = ON, mview_rewrite_use_manual_views = ON;
+WITH q AS (SELECT item, SUM(qty) AS total, COUNT(*) AS n FROM sales GROUP BY item) SELECT q1.item, q1.total, q2.item, q2.n FROM q q1, q q2 WHERE q1.item = q2.item + 1 AND q1.total > 60;
+SHOW WARNINGS;
+Level	Code	Message
+Note	1105	mview_rewrite: `test`.`mv_pairs`: no SELECT privilege on `test`.`mv_pairs`
+Note	1105	mview_rewrite: the query is not used: WITH
+Note	1105	mview_rewrite: query at character 11: view `test`.`mv_pairs$mv_d1`: no SELECT privilege on the view
+connection default;
+GRANT SELECT ON test.mv_pairs TO mvr_user@localhost;
+connection limited;
+WITH q AS (SELECT item, SUM(qty) AS total, COUNT(*) AS n FROM sales GROUP BY item) SELECT q1.item, q1.total, q2.item, q2.n FROM q q1, q q2 WHERE q1.item = q2.item + 1 AND q1.total > 60;
+SHOW WARNINGS;
+Level	Code	Message
+Note	1105	mview_rewrite: `test`.`mv_pairs`: the statement is its query
+Note	4294	The query is answered from materialized views: SELECT `item` AS `item`, `total` AS `total`, `item_2` AS `item`, `n` AS `n` FROM `test`.`mv_pairs`
+connection default;
+REVOKE SELECT ON test.sales FROM mvr_user@localhost;
+connection limited;
+WITH q AS (SELECT item, SUM(qty) AS total, COUNT(*) AS n FROM sales GROUP BY item) SELECT q1.item, q1.total, q2.item, q2.n FROM q q1, q q2 WHERE q1.item = q2.item + 1 AND q1.total > 60;
+ERROR 42000: SELECT command denied to user 'mvr_user'@'localhost' for table `test`.`sales`
+connection default;
+disconnect limited;
+DROP USER mvr_user@localhost;
+# REFRESH MANUAL views are not used without mview_rewrite_use_manual_views
+SET SESSION mview_rewrite_use_manual_views = OFF;
+WITH q AS (SELECT item, SUM(qty) AS total, COUNT(*) AS n FROM sales GROUP BY item) SELECT q1.item, q1.total, q2.item, q2.n FROM q q1, q q2 WHERE q1.item = q2.item + 1 AND q1.total > 60;
+SHOW WARNINGS;
+Level	Code	Message
+Note	1105	mview_rewrite: `test`.`mv_pairs`: REFRESH MANUAL (see mview_rewrite_use_manual_views)
+Note	1105	mview_rewrite: the query is not used: WITH
+Note	1105	mview_rewrite: query at character 11: view `test`.`mv_pairs$mv_d1`: REFRESH MANUAL (see mview_rewrite_use_manual_views)
+SET SESSION mview_rewrite_use_manual_views = ON, mview_rewrite_trace = OFF;
+DROP MATERIALIZED VIEW mv_pairs;
+#
+# A list of columns; names of columns that are not names; SELECT *
+#
+CREATE MATERIALIZED VIEW v (a, b, c) REFRESH MANUAL AS SELECT d.item + 1, d.s, `d`.`s` * 2 AS `a ``b` FROM (SELECT item, SUM(price) AS s FROM sales GROUP BY item) d WHERE d.s > 5;
+SELECT d.item + 1, d.s, `d`.`s` * 2 AS `a ``b` FROM (SELECT item, SUM(price) AS s FROM sales GROUP BY item) d WHERE d.s > 5;
+# rewritten: SELECT `a` AS `d.item + 1`, `b` AS `s`, `c` AS `a ``b` FROM `test`.`v`
+DROP MATERIALIZED VIEW v;
+CREATE MATERIALIZED VIEW v REFRESH MANUAL AS SELECT * FROM (SELECT item, SUM(price) AS s FROM sales GROUP BY item) d WHERE d.s > 5;
+SELECT * FROM (SELECT item, SUM(price) AS s FROM sales GROUP BY item) d WHERE d.s > 5;
+# rewritten: SELECT * FROM (SELECT `v$mv_d1`.`mv$g0` AS `item`, `v$mv_d1`.`mv$s1` AS `s` FROM `test`.`v$mv_d1` `v$mv_d1`) d WHERE d.s > 5
+DROP MATERIALIZED VIEW v;
+#
+# Text in quotes is compared as it is
+#
+CREATE MATERIALIZED VIEW v REFRESH MANUAL AS SELECT d.x FROM (SELECT CONCAT(item, ' AND  -- #') AS x FROM sales WHERE id < 4) d;
+SELECT d.x FROM (SELECT CONCAT(item, ' AND  -- #') AS x FROM sales WHERE id < 4) d;
+# rewritten: SELECT `x` AS `x` FROM `test`.`v`
+SELECT d.x FROM (SELECT CONCAT(item, ' and  -- #') AS x FROM sales WHERE id < 4) d;
+# not rewritten
+SELECT d.x FROM (SELECT CONCAT(item, ' AND -- #') AS x FROM sales WHERE id < 4) d;
+# not rewritten
+DROP MATERIALIZED VIEW v;
+DROP TABLE sales;

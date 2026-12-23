@@ -37,6 +37,14 @@ There is no comparison of costs. Of the views that match, the one is taken
 that replaces the most tables, then one that aggregates, then one with the
 same groups, then the one with fewer extra tables and conditions.
 
+Views with common table expressions or derived tables are not matched in this
+way. A statement with the text of the query of such a view reads the view. White
+space, comments and the letter case of reserved words do not matter; the default
+schema, the sql_mode and the character sets have to be those of the session that
+made the view, and the select list must not have a *. The hidden views that hold
+the results of the common table expressions and derived tables are matched like
+other views if they read base tables only.
+
 A statement that is not one such query block is rewritten in parts: its common
 table expressions, subqueries, derived tables and parenthesised parts of set
 operations, each one as if it were a statement. A correlated subquery is left

@@ -1,0 +1,33 @@
+call mtr.add_suppression("MVIEW_REFRESH");
+#
+# mariadb-binlog and materialized views with common table expressions and
+# derived tables: the statements make the hidden views again
+#
+RESET MASTER;
+CREATE DATABASE d1;
+USE d1;
+CREATE TABLE t (id INT PRIMARY KEY, g INT, v INT) ENGINE=InnoDB;
+INSERT INTO t VALUES (1,1,1),(2,1,2),(3,2,3);
+CREATE MATERIALIZED VIEW v ENGINE=InnoDB AS WITH q AS (SELECT g, COUNT(*) AS n, SUM(v) AS s FROM d1.t GROUP BY g) SELECT q.g, q.s, d.m FROM q JOIN (SELECT g, MAX(v) AS m FROM d1.t GROUP BY g) d ON d.g = q.g;
+INSERT INTO t VALUES (4,2,4), (5,3,5);
+UPDATE t SET v= 10 WHERE id = 1;
+USE test;
+d1.v: 3 rows, 0 missing, 0 extra
+FLUSH BINARY LOGS;
+# the daemon maintains the replayed view
+DROP DATABASE d1;
+d1.v: 3 rows, 0 missing, 0 extra
+DELETE FROM d1.t WHERE id = 1;
+d1.v: 3 rows, 0 missing, 0 extra
+# without the binary log
+DROP DATABASE d1;
+d1.v: 3 rows, 0 missing, 0 extra
+SELECT table_name FROM information_schema.tables WHERE table_schema = 'd1' ORDER BY table_name;
+table_name
+t
+v
+v$mv_d1
+v$mv_d1$mv_state
+v$mv_d2
+v$mv_d2$mv_state
+DROP DATABASE d1;

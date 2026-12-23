@@ -39,6 +39,14 @@
   A one-row state table next to V (same engine) records the binary log
   position as of which V is exact.
 
+  Hidden views: every common table expression and every derived table of a
+  definition is a materialized view of its own, <view>$mv_d<N>, in the schema
+  of the view. The definition reads its table as a base table, so every
+  view is one query block of tables, a join view or an aggregate view. The
+  hidden views are made, filled, altered and dropped with the view that owns
+  them. A common table expression or a derived table that occurs twice is one
+  hidden view.
+
   The standard containers are used here, unlike in most of the server: the
   metadata is shared with the maintenance code, which works on SQL text
   outside of any statement arena.
@@ -83,6 +91,8 @@ struct Mview_table
   std::vector<std::string> pk_columns;
   /// Join views: the columns of V that hold the row key, same order
   std::vector<std::string> key_columns;
+  /// The table of a hidden view of the same view
+  bool hidden= false;
   /// Every column of the instance that the view references, plus the key
   std::vector<std::string> ref_columns;
 
@@ -135,6 +145,18 @@ struct Mview_def
   /// Reads a TIMESTAMP: exact only for sessions in UTC
   bool time_zone_dependent= false;
 
+  /// A hidden view: the name of the view that it belongs to
+  std::string owner;
+  /**
+    The hidden views in the order in which they are filled: a view after
+    those that it reads. They have the epoch and the refresh mode of the
+    view; if not, a statement was interrupted by a crash.
+  */
+  std::vector<std::string> hidden_views;
+  /// A view with hidden views: the SELECT as the user wrote it, the default
+  /// schema and mview_query_settings() of the session
+  std::string query_text, query_db, query_settings;
+
   /// Table instances in FROM clause order
   std::vector<Mview_table> tables;
   /// Index of an instance that is never NULL-extended
@@ -158,6 +180,11 @@ struct Mview_def
   std::string count_column;
   std::vector<Mview_agg_state> states;
   std::string state_name;  ///< Binary log position table, in schema db
+
+  // Set by CREATE only
+  /// A hidden view: the length and the decimals of the columns that would be
+  /// DOUBLE(M,D) columns, and are DOUBLE columns so as not to be rounded
+  std::map<std::string, std::pair<unsigned, unsigned>> double_columns;
 
   // Set by mview_load_all() only
   std::string problem;         ///< Why the view cannot be maintained
@@ -206,6 +233,10 @@ typedef std::map<Mview_table_name, Mview_base_table> Mview_base_tables;
 */
 bool mview_load_all(THD *thd, std::vector<Mview_def> *views,
                     Mview_base_tables *tables);
+
+/** What the meaning of the text of a query depends on, except for the default
+    schema: equal for two sessions in which the text is the same query */
+std::string mview_query_settings(THD *thd);
 
 /** The schema or the name is not the one of a materialized view any more */
 void mview_registry_changed();

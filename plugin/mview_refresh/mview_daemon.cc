@@ -678,10 +678,22 @@ struct View
   bool snapshot_class= false;           ///< It and its base tables: InnoDB
   bool no_snapshot= false;
 
+  /*
+    Hidden views (see "Trees of views")
+  */
+  /// A view with hidden views: these and the view itself, in the order in
+  /// which they are changed. Empty for other views, and for hidden ones.
+  std::vector<View*> tree;
+  /// A hidden view: its rows that the running transaction deleted and
+  /// inserted, as a delta table, and their number
+  std::string changed_rows;
+  ulonglong changed_count= 0;
+
   std::vector<std::string> all_tmp_tables() const
   {
     std::vector<std::string> res= delta;
-    for (const std::string *table : {&key_table, &gd, &gs, &nv, &rg})
+    for (const std::string *table : {&key_table, &gd, &gs, &nv, &rg,
+                                     &changed_rows})
       if (!table->empty())
         res.push_back(*table);
     return res;
@@ -808,6 +820,10 @@ private:
 
   /* Views */
   bool load_views();
+  std::string setup_view(View *view);
+  /// The last load_views() has not found a hidden view
+  bool hidden_view_missing= false;
+  std::string link_tree(View *root, bool *torn, bool *missing);
   void track(const Mview_table_name &name, const std::set<unsigned> &columns);
   void drop_tmp_tables(View *view);
   void mark_stale(View *view, const std::string &reason,
@@ -867,10 +883,14 @@ private:
                    Sql_error *error);
   bool insert_null_keys(const std::string &head, const std::string &lhs,
                         const Key_sets::Keys &keys, Sql_error *error);
+  bool insert_hidden_keys(const View &view, size_t instance,
+                          const std::string &changed_rows,
+                          const std::string &insert_k, Sql_error *error);
 
   /* Aggregate views */
   enum class Outcome { DONE, NEED_PIN, NEED_REFRESH };
   Result apply_agg_view(View *view, bool allow_defer, bool *waits);
+  bool widen_doubles(const std::string &table, Sql_error *error);
   bool apply_agg_once(View *view, bool commit, Sql_error *error,
                       Outcome *outcome, std::string *why, bool *advanced);
   bool ensure_agg_tables(View *view, Sql_error *error);
@@ -886,6 +906,24 @@ private:
   bool position_usable(const View &view) const
   { return view.pos_valid && file_ordinal(view.pos.file) >= 0; }
   bool has_new_rows(const View &view) const;
+
+  /* Trees of views */
+  const View *hidden_view(const Mview_table &table) const
+  {
+    auto it= table.hidden ? views_by_name.find({table.db, table.table}) :
+                            views_by_name.end();
+    return it == views_by_name.end() ? NULL : it->second;
+  }
+  bool needs_lock(const View &view) const;
+  bool needs_lock_alone(const View &view) const;
+  bool ensure_changed_rows(View *view, Sql_error *error);
+  bool capture_rows(View *view, const std::string &alias,
+                    const std::string &from, const char *sign,
+                    Sql_error *error);
+  Result apply_tree(View *root, bool allow_defer, bool *waits);
+  bool apply_tree_once(View *root, Sql_error *error, Outcome *outcome,
+                       std::string *why);
+
   static bool reads_base_tables(const View &view)
   {
     return view.force_pin || !view.def.delta_capable ||
@@ -937,6 +975,7 @@ private:
   bool serving= false;
   time_t serving_since= 0;
   std::vector<View> views;
+  std::map<Mview_table_name, View*> views_by_name;
   Mview_base_tables base_tables;
   std::map<Mview_table_name, Tracked_table> tracked;
   /// The views before the last load: were they followed
@@ -1380,8 +1419,15 @@ void Daemon::publish_maintained()
   {
     /* Others see the steps of a change of a view that is not transactional */
     for (const View &view : views)
-      if (view.maintained && !view.needs_refresh && view.transactional)
-        list.push_back({view.def.db, view.def.name, view.def.epoch});
+    {
+      if (!view.maintained || view.needs_refresh || !view.transactional)
+        continue;
+      list.push_back({view.def.db, view.def.name, view.def.epoch});
+      for (const View *member : view.tree)
+        if (member != &view)
+          list.push_back({member->def.db, member->def.name,
+                          member->def.epoch});
+    }
   }
   mview_set_maintained(std::move(list));
 }
@@ -1520,6 +1566,95 @@ void Daemon::track(const Mview_table_name &name,
 
 
 /**
+  Prepare a view that is maintained: the names of its temporary tables, ...
+  @return why it cannot be maintained; empty if it can
+*/
+std::string Daemon::setup_view(View *view)
+{
+  const Mview_def &def= view->def;
+  const size_t i= view - &views[0];
+  for (const Mview_table &table : def.tables)
+    if (binlog_filter->is_on() && !table.hidden &&
+        !binlog_filter->db_ok(table.db.c_str()))
+      return "the changes of schema " + table.db + " are not written to the "
+             "binary log (binlog_do_db, binlog_ignore_db)";
+
+  /* Names for the temporary tables */
+  auto tmp_name= [&](const char *kind, size_t n)
+  {
+    return qualified(def.db, "mview_refresh_" + std::string(kind) +
+                             std::to_string(i) + "_" + std::to_string(n));
+  };
+  if (!def.owner.empty())
+    view->changed_rows= tmp_name("h", 0);
+  if (def.is_aggregate || view->join_where())
+    for (size_t t= 0; t < def.tables.size(); t++)
+      view->delta.push_back(tmp_name("d", t));
+  if (def.is_aggregate)
+  {
+    view->state_table= qualified(def.db, def.state_name);
+    if (def.delta_capable)
+    {
+      view->gd= tmp_name("gd", 0);
+      view->gs= tmp_name("gs", 0);
+      view->nv= tmp_name("nv", 0);
+    }
+    if (!def.group_exprs.empty())
+      view->rg= tmp_name("rg", 0);
+    view->snapshot_class= !strcasecmp(def.engine.c_str(), "InnoDB");
+    for (const Mview_table &table : def.tables)
+      view->snapshot_class&=
+        !strcasecmp(base_tables.at({table.db, table.table}).engine.c_str(),
+                    "InnoDB");
+  }
+  else
+  {
+    view->key_table= tmp_name("k", 0);
+    for (size_t k= 0; k < def.tables[def.root].pk_columns.size(); k++)
+      view->key_cols.push_back(quote("mvk" + std::to_string(k)));
+  }
+  return "";
+}
+
+
+/**
+  Find the hidden views of a view.
+  @param[out] torn  a statement that changes the tree was interrupted by a
+                    crash: the views must be refreshed
+  @param[out] missing  a hidden view does not exist
+  @return why the view cannot be maintained; empty if it can
+*/
+std::string Daemon::link_tree(View *root, bool *torn, bool *missing)
+{
+  for (const std::string &name : root->def.hidden_views)
+  {
+    auto it= views_by_name.find({root->def.db, name});
+    if (it == views_by_name.end())
+    {
+      *missing= true;
+      return "the table " + name + " of one of its common table expressions "
+             "or derived tables does not exist";
+    }
+    View *hidden= it->second;
+    root->tree.push_back(hidden);
+    root->signature= hash_string(std::to_string(hidden->signature),
+                                 root->signature);
+    root->transactional&= hidden->transactional;
+    *torn|= hidden->def.epoch != root->def.epoch || hidden->def.unfilled ||
+            hidden->def.refresh_mode != root->def.refresh_mode;
+    /*
+      The definitions of MANUAL views are loaded without the columns of the
+      base tables.
+    */
+    if (hidden->def.refresh_mode != root->def.refresh_mode)
+      return "ALTER MATERIALIZED VIEW was interrupted";
+  }
+  root->tree.push_back(root);
+  return "";
+}
+
+
+/**
   Load the materialized views and decide which ones are maintained.
 
   Does a view have every change that the reader is past?
@@ -1577,6 +1712,7 @@ bool Daemon::load_views()
       view.def.refresh_mode == Mview_refresh_mode::SYNCHRONOUS &&
       !view.needs_refresh;
   /* Rows that were decoded with other columns: see Changes::merge() */
+  views_by_name.clear();
   views.clear();
   tracked.clear();
   table_maps.clear();
@@ -1589,11 +1725,17 @@ bool Daemon::load_views()
   {
     View &view= views[i];
     view.def= std::move(defs[i]);
-    const Mview_def &def= view.def;
-    view.key= {def.db, def.name};
+    view.key= {view.def.db, view.def.name};
     view.name= qualified(view.key);
-    view.transactional= def.transactional;
-    view.signature= view_signature(def);
+    view.transactional= view.def.transactional;
+    view.signature= view_signature(view.def);
+    views_by_name[view.key]= &view;
+  }
+  for (View &view : views)
+  {
+    const Mview_def &def= view.def;
+    if (!def.owner.empty())
+      continue;                                 // see its owner
     seen.insert(view.key);
     if (def.refresh_mode != Mview_refresh_mode::SYNCHRONOUS)
     {
@@ -1601,53 +1743,27 @@ bool Daemon::load_views()
       continue;
     }
 
-    std::string problem= def.problem;
-    for (const Mview_table &table : def.tables)
+    std::string problem;
+    bool torn_tree= false, missing= false;
+    if (!def.hidden_views.empty())
+      problem= link_tree(&view, &torn_tree, &missing);
+    if (missing && !hidden_view_missing)
     {
-      const LEX_CSTRING db= {table.db.data(), table.db.size()};
-      if (problem.empty() && binlog_filter->is_on() &&
-          !binlog_filter->db_ok(table.db.c_str()))
-        problem= "the changes of schema " + std::string(db.str, db.length) +
-                 " are not written to the binary log (binlog_do_db, "
-                 "binlog_ignore_db)";
+      /* DROP MATERIALIZED VIEW is probably on its way: look again */
+      hidden_view_missing= true;
+      return true;
     }
+    std::vector<View*> members= view.tree;
+    if (members.empty())
+      members.push_back(&view);
+    for (View *member : members)
+      if (problem.empty())
+        problem= member->def.problem.empty() ? setup_view(member) :
+                                               member->def.problem;
     if (!problem.empty())
     {
       mark_stale(&view, problem);
       continue;
-    }
-
-    /* Names for the temporary tables */
-    auto tmp_name= [&](const char *kind, size_t n)
-    {
-      return qualified(def.db, "mview_refresh_" + std::string(kind) +
-                               std::to_string(i) + "_" + std::to_string(n));
-    };
-    if (def.is_aggregate || view.join_where())
-      for (size_t t= 0; t < def.tables.size(); t++)
-        view.delta.push_back(tmp_name("d", t));
-    if (def.is_aggregate)
-    {
-      view.state_table= qualified(def.db, def.state_name);
-      if (def.delta_capable)
-      {
-        view.gd= tmp_name("gd", 0);
-        view.gs= tmp_name("gs", 0);
-        view.nv= tmp_name("nv", 0);
-      }
-      if (!def.group_exprs.empty())
-        view.rg= tmp_name("rg", 0);
-      view.snapshot_class= !strcasecmp(def.engine.c_str(), "InnoDB");
-      for (const Mview_table &table : def.tables)
-        view.snapshot_class&=
-          !strcasecmp(base_tables.at({table.db, table.table}).engine.c_str(),
-                      "InnoDB");
-    }
-    else
-    {
-      view.key_table= tmp_name("k", 0);
-      for (size_t k= 0; k < def.tables[def.root].pk_columns.size(); k++)
-        view.key_cols.push_back(quote("mvk" + std::to_string(k)));
     }
 
     bool adopt;
@@ -1668,35 +1784,45 @@ bool Daemon::load_views()
       /* Followed without a gap, or filled again */
       adopt= false;
     }
-    adopt|= refresh_all_pending || def.unfilled ||
+    adopt|= refresh_all_pending || def.unfilled || torn_tree ||
             (!view.transactional && !ever_loaded && !clean_start);
-    const bool forced= refresh_all_pending || def.unfilled ||
+    const bool forced= refresh_all_pending || def.unfilled || torn_tree ||
                        (!view.transactional && !clean_start);
 
-    if (def.is_aggregate)
+    bool all_ahead= true, any_aggregate= false, unusable= false;
+    for (View *member : members)
     {
+      if (!member->def.is_aggregate)
+        continue;
       /*
         An aggregate view says itself up to where it is exact. It needs a
         refresh if that is unknown, or if the reader is past it and did not
         collect its rows on the way.
       */
       Sql_error error;
-      const bool failed= read_view_position(&view, false, &error);
+      const bool failed= read_view_position(member, false, &error);
       end_transaction(!failed);
       if (failed)
       {
         if (is_transient(error.code) || should_stop() ||
             mview_registry_version != version)
           return true;
-        mark_stale(&view, "its state table cannot be read: " + error.print());
-        continue;
+        problem= "its state table cannot be read: " + error.print();
+        break;
       }
-      if (!position_usable(view))
-        adopt= true;
-      else if (adopt && !forced && file >= 0 &&
-               !is_after(reader_position(), view.pos))
-        adopt= false;
+      any_aggregate= true;
+      unusable|= !position_usable(*member);
+      all_ahead&= file >= 0 && !is_after(reader_position(), member->pos);
     }
+    if (!problem.empty())
+    {
+      mark_stale(&view, problem);
+      continue;
+    }
+    if (unusable)
+      adopt= true;
+    else if (adopt && !forced && any_aggregate && all_ahead)
+      adopt= false;
     if (adopt)
     {
       known.erase(view.key);    // not in the state file until it is refreshed
@@ -1706,12 +1832,13 @@ bool Daemon::load_views()
       mark_in_sync(&view);
     count++;
 
-    for (const Mview_table &table : def.tables)
+    for (const View *member : members)
+    for (const Mview_table &table : member->def.tables)
     {
       const Mview_table_name name(table.db, table.table);
       std::set<unsigned> columns(table.pk_ordinals.begin(),
                                  table.pk_ordinals.end());
-      if (!view.delta.empty())
+      if (!member->delta.empty())
         columns.insert(table.ref_ordinals.begin(), table.ref_ordinals.end());
       track(name, columns);
       tracked[name].is_base= true;
@@ -1765,6 +1892,7 @@ bool Daemon::load_views()
   status.views= count;
   registry_version= version;
   views_loaded= ever_loaded= true;
+  hidden_view_missing= false;
   if (refresh_all_pending)
   {
     /* The views are not in the state file until they are refreshed */
@@ -2560,7 +2688,8 @@ Daemon::Read Daemon::read_batch(std::string *why)
 
 /**
   After a failed attempt: roll back and decide what is next. Result::OK is to
-  try again, or to give up if *give_up is set.
+  try again, or to give up if *give_up is set. Result::REPIN: the locks on the
+  base tables are released.
 */
 Result Daemon::after_error(const Sql_error &error, uint *attempt,
                            bool *give_up, const char *what, const View &view)
@@ -2585,9 +2714,18 @@ Result Daemon::after_error(const Sql_error &error, uint *attempt,
     *give_up= true;
     return Result::OK;
   }
+  /*
+    Not with the base tables locked: who has the lock that we need may wait for
+    them, a REFRESH of the user for example. We would be the victim every time.
+  */
+  const bool repin= transient && !pin_tickets.empty();
+  if (repin)
+    release_pin();
   pause(transient ? MY_MIN(100UL * *attempt, 5000UL) : 100UL);
   if (should_stop())
     return Result::STOP;
+  if (repin)
+    return sv_enabled ? Result::REPIN : Result::RESTART;
   return sv_enabled ? Result::OK : Result::RESTART;
 }
 
@@ -2612,14 +2750,20 @@ Result Daemon::refresh_view(View *view, const std::string &reason)
         !end_transaction(true, &error))
     {
       status.full_refreshes++;
-      view->force_pin= false;
       torn= false;
-      if (view->def.is_aggregate)
+      std::vector<View*> members= view->tree;
+      if (members.empty())
+        members.push_back(view);
+      load_index_files();
+      for (View *member : members)
       {
-        load_index_files();
-        const bool failed= read_view_position(view, false, &error);
+        member->force_pin= false;
+        member->applied_trx= (unsigned) batch.trx_ends.size();
+        if (!member->def.is_aggregate)
+          continue;
+        const bool failed= read_view_position(member, false, &error);
         end_transaction(!failed);
-        if (failed || !position_usable(*view))
+        if (failed || !position_usable(*member))
         {
           mark_stale(view, "REFRESH did not record a position that is in the "
                      "binary log", true);
@@ -2627,7 +2771,6 @@ Result Daemon::refresh_view(View *view, const std::string &reason)
         }
       }
       mark_in_sync(view);
-      view->applied_trx= (unsigned) batch.trx_ends.size();
       refreshed[view->key]= batch.changes.requests;
       return was_pinned ? Result::REPIN : Result::OK;
     }
@@ -2672,6 +2815,12 @@ static String_vector base_sources(const Mview_def &def)
   for (const Mview_table &table : def.tables)
     sources.push_back(qualified(table.db, table.table));
   return sources;
+}
+
+
+static std::string with_comma(const std::string &list)
+{
+  return list.empty() ? list : list + ", ";
 }
 
 
@@ -2734,6 +2883,23 @@ bool Daemon::fill_delta(const View &view, size_t instance, size_t *count,
   *count= 0;
   if (exec("DELETE FROM " + delta, error))
     return true;
+  if (const View *hidden= hidden_view(table))
+  {
+    if (!hidden->changed_count)
+      return false;
+    const std::string columns= with_comma(column_list(table.ref_columns, "")) +
+                               "`mv$sign`";
+    const std::string rows= "SELECT " + columns + " FROM " +
+                            hidden->changed_rows +
+                            (view.def.is_aggregate ? "" :
+                                                     " WHERE `mv$sign` < 0");
+    ulonglong number;
+    if (exec("INSERT INTO " + delta + " (" + columns + ") " + rows, error) ||
+        exec_number("SELECT COUNT(*) FROM " + delta, error, &number))
+      return true;
+    *count= number;
+    return false;
+  }
   auto changes= batch.changes.tables.find({table.db, table.table});
   if (changes == batch.changes.tables.end())
     return false;
@@ -2811,13 +2977,21 @@ bool Daemon::fill_delta(const View &view, size_t instance, size_t *count,
 /** Do the old rows of the join have to be found in the base tables */
 bool Daemon::join_needs_pin(const View &view) const
 {
-  if (!view.join_where() || !view.maintained || view.needs_refresh)
+  if (!view.join_where())
     return false;
   for (size_t t= 0; t < view.def.tables.size(); t++)
   {
     const Mview_table &table= view.def.tables[t];
+    if (t == view.def.root)
+      continue;
+    if (const View *hidden= hidden_view(table))
+    {
+      if (has_new_rows(*hidden))
+        return true;
+      continue;
+    }
     auto changes= batch.changes.tables.find({table.db, table.table});
-    if (t == view.def.root || changes == batch.changes.tables.end())
+    if (changes == batch.changes.tables.end())
       continue;
     for (const Row_change &row : changes->second.rows)
       if (!is_applied(view, row))
@@ -2974,6 +3148,44 @@ bool Daemon::insert_null_keys(const std::string &head, const std::string &lhs,
 
 
 /**
+  The root keys that the changed rows of a hidden view lead to: the rows of
+  the view that were made from its old rows, and the root rows that its new
+  rows join with now. As for the keys of base tables, but the keys come from a
+  table.
+*/
+bool Daemon::insert_hidden_keys(const View &view, size_t instance,
+                                const std::string &changed_rows,
+                                const std::string &insert_k, Sql_error *error)
+{
+  const Mview_def &def= view.def;
+  const Mview_table &root= def.tables[def.root];
+  const Mview_table &table= def.tables[instance];
+  if (instance == def.root)
+    return exec(insert_k + "SELECT DISTINCT " +
+                column_list(table.pk_columns, "") + " FROM " + changed_rows,
+                error);
+  std::string old_match, new_match;
+  for (size_t k= 0; k < table.pk_columns.size(); k++)
+  {
+    const std::string key= (k ? " AND `mvh`." : "`mvh`.") +
+                           quote(table.pk_columns[k]) +
+                           (table.key_nullable ? " <=> " : " = ");
+    old_match+= key + "`mvd`." + quote(table.key_columns[k]);
+    new_match+= key + quote(table.alias) + "." + quote(table.pk_columns[k]);
+  }
+  const std::string from= def.from_sql.substr(strlen("FROM "));
+  return exec(insert_k + "SELECT DISTINCT " +
+              column_list(root.key_columns, "`mvd`.") + " FROM " +
+              changed_rows + " AS `mvh` JOIN " + view.name + " AS `mvd` ON " +
+              old_match + " WHERE `mvh`.`mv$sign` < 0", error) ||
+         exec(insert_k + "SELECT DISTINCT " +
+              column_list(root.pk_columns, quote(root.alias) + ".") +
+              " FROM (" + from + ") JOIN " + changed_rows + " AS `mvh` ON " +
+              new_match + " WHERE `mvh`.`mv$sign` > 0", error);
+}
+
+
+/**
   One attempt to apply the batch to a join view, in one transaction:
 
     K := root keys of the changed rows
@@ -3010,6 +3222,13 @@ bool Daemon::apply_join_once(View *view, const std::vector<Key_sets> &keys,
     const Mview_table &table= def.tables[t];
     const Key_sets &sets= keys[t];
     const bool single= table.pk_columns.size() == 1;
+    if (const View *hidden= hidden_view(table))
+    {
+      if (hidden->changed_count &&
+          insert_hidden_keys(*view, t, hidden->changed_rows, insert_k, error))
+        return true;
+      continue;
+    }
     if (sets.empty())
       continue;
     if (t == def.root)
@@ -3119,8 +3338,17 @@ bool Daemon::apply_join_once(View *view, const std::vector<Key_sets> &keys,
   }
   if (!view->transactional)
     torn= true;
-  if (exec("DELETE `mvd` FROM " + view->name + " AS `mvd` JOIN " +
-           view->key_table + " AS `mvk` ON " + on, error))
+  const std::string changed_from= " FROM " + view->name + " AS `mvd` JOIN " +
+                                  view->key_table + " AS `mvk` ON " + on;
+  /*
+    A key can be in the table more than once: UNIQUE allows that if a column
+    is NULL, and there may be no key. A changed row counts once.
+  */
+  const std::string captured_from= " FROM " + view->name + " AS `mvd` JOIN "
+                                   "(SELECT DISTINCT * FROM " +
+                                   view->key_table + ") AS `mvk` ON " + on;
+  if (capture_rows(view, "`mvd`.", captured_from, "-1", error) ||
+      exec("DELETE `mvd`" + changed_from, error))
     return true;
 
   std::string sql= "INSERT INTO " + view->name + " (" + def.detail_columns +
@@ -3133,7 +3361,8 @@ bool Daemon::apply_join_once(View *view, const std::vector<Key_sets> &keys,
   else
     sql+= (root.pk_columns.size() == 1 ? root_pk : "(" + root_pk + ")") +
           " IN (SELECT " + k_cols + " FROM " + view->key_table + ")";
-  return exec(sql, error);
+  return exec(sql, error) ||
+         capture_rows(view, "`mvd`.", captured_from, "1", error);
 }
 
 
@@ -3257,11 +3486,20 @@ bool Daemon::read_view_position(View *view, bool for_update, Sql_error *error)
 }
 
 
-/** Does the batch have rows that the aggregate view does not have */
+/**
+  Does the batch have rows of the base tables of the view, or of the hidden
+  views that it reads, that it does not have
+*/
 bool Daemon::has_new_rows(const View &view) const
 {
   for (const Mview_table &table : view.def.tables)
   {
+    if (const View *hidden= hidden_view(table))
+    {
+      if (has_new_rows(*hidden))
+        return true;
+      continue;
+    }
     auto changes= batch.changes.tables.find({table.db, table.table});
     if (changes == batch.changes.tables.end())
       continue;
@@ -3303,11 +3541,6 @@ static std::string group_by(const Mview_def &def)
 }
 
 /** Something before a list of other columns */
-static std::string with_comma(const std::string &list)
-{
-  return list.empty() ? list : list + ", ";
-}
-
 /** The columns that are written: groups, count and states */
 static std::string view_columns(const Mview_def &def)
 {
@@ -3403,6 +3636,25 @@ static std::string delta_term(const Mview_def &def, const std::string &from,
 
 
 /**
+  Make the DOUBLE(M,D) columns of a temporary table DOUBLE columns. An
+  expression like STDDEV(c) or d / 3 can have such a type, and its values would
+  be rounded: the groups would not be found again.
+*/
+bool Daemon::widen_doubles(const std::string &table, Sql_error *error)
+{
+  Result_rows columns;
+  if (exec("SHOW COLUMNS FROM " + table, error, &columns))
+    return true;
+  std::string changes;
+  for (const Result_row &column : columns)
+    if (!column[1].second.compare(0, 7, "double("))
+      changes+= (changes.empty() ? " MODIFY " : ", MODIFY ") +
+                quote(column[0].second) + " DOUBLE NULL";
+  return !changes.empty() && exec("ALTER TABLE " + table + changes, error);
+}
+
+
+/**
   The temporary tables of an aggregate view:
     delta  the images of the changed rows, one table per instance
     gd     the terms of the changes of the groups
@@ -3427,14 +3679,16 @@ bool Daemon::ensure_agg_tables(View *view, Sql_error *error)
       (exec(create + view->gd + " ENGINE=Aria AS " +
             delta_term(def, def.from_sql, "CAST(1 AS SIGNED)", true,
                        &columns) + " LIMIT 0", error) ||
+       widen_doubles(view->gd, error) ||
        exec(create + view->gs + as + "* FROM " + view->gd + " LIMIT 0",
             error) ||
        exec(create + view->nv + as + view_columns(def) + " FROM " +
             view->name + " LIMIT 0", error)))
     return true;
   if (!view->rg.empty() &&
-      exec(create + view->rg + as + group_select(def) + " " + def.from_sql +
-           " LIMIT 0", error))
+      (exec(create + view->rg + as + group_select(def) + " " + def.from_sql +
+            " LIMIT 0", error) ||
+       widen_doubles(view->rg, error)))
     return true;
   view->tmp_ready= true;
   return false;
@@ -3601,14 +3855,17 @@ bool Daemon::apply_delta(View *view, const std::vector<size_t> &changed,
 
   if (!view->transactional)
     torn= true;
-  return exec("DELETE `mvv` FROM " + view->name + " AS `mvv` JOIN " +
-              view->gs + " AS `mvd` ON " + match, error) ||
+  const std::string changed_from= " FROM " + view->name + " AS `mvv` JOIN " +
+                                  view->gs + " AS `mvd` ON " + match;
+  return capture_rows(view, "`mvv`.", changed_from, "-1", error) ||
+         exec("DELETE `mvv`" + changed_from, error) ||
          /* A view without GROUP BY always has its row */
          exec("INSERT INTO " + view->name + " (" + view_columns(def) +
               ") SELECT " + view_columns(def) + " FROM " + view->nv +
               (grouped ? " WHERE " + quote(def.count_column) + " <> 0" : ""),
               error) ||
-         (lost_groups && recompute_groups(*view, error));
+         (lost_groups && recompute_groups(*view, error)) ||
+         capture_rows(view, "`mvv`.", changed_from, "1", error);
 }
 
 
@@ -3620,7 +3877,9 @@ bool Daemon::apply_delta(View *view, const std::vector<size_t> &changed,
   instance in turn, the instance is its delta table, every other changed
   instance is its base table or the old images of its delta table, and every
   NULL-supplying instance is its base table or empty (for the NULL-extended
-  rows). The WHERE is not used: more groups than needed do no harm.
+  rows). The changed instance is empty, too, if it is NULL-supplying: a row
+  whose last match went away is a new NULL-extended row, and the delta table
+  matches it. The WHERE is not used: more groups than needed do no harm.
 */
 bool Daemon::apply_recompute(View *view, const std::vector<size_t> &changed,
                              Sql_error *error, Outcome *outcome)
@@ -3631,8 +3890,11 @@ bool Daemon::apply_recompute(View *view, const std::vector<size_t> &changed,
   {
     if (!view->transactional)
       torn= true;
-    return exec("DELETE FROM " + view->name, error) ||
-           recompute_groups(*view, error);
+    const std::string all= " FROM " + view->name + " AS `mvv`";
+    return capture_rows(view, "`mvv`.", all, "-1", error) ||
+           exec("DELETE FROM " + view->name, error) ||
+           recompute_groups(*view, error) ||
+           capture_rows(view, "`mvv`.", all, "1", error);
   }
 
   const String_vector bases= base_sources(def);
@@ -3644,7 +3906,12 @@ bool Daemon::apply_recompute(View *view, const std::vector<size_t> &changed,
     for (size_t t= 0; t < n; t++)
     {
       if (t == target)
+      {
         options[t].push_back(view->delta[t]);
+        if (def.tables[t].null_supplying)
+          options[t].push_back("(SELECT * FROM " + bases[t] +
+                               " WHERE FALSE)");
+      }
       else
       {
         options[t].push_back(bases[t]);
@@ -3671,8 +3938,11 @@ bool Daemon::apply_recompute(View *view, const std::vector<size_t> &changed,
         sources.push_back(options[t][rest % options[t].size()]);
         rest/= options[t].size();
       }
-      statements.push_back("SELECT DISTINCT " + group_select(def) + " " +
-                           from_clause(def, sources));
+      const std::string statement= "SELECT DISTINCT " + group_select(def) +
+                                   " " + from_clause(def, sources);
+      if (std::find(statements.begin(), statements.end(), statement) ==
+          statements.end())
+        statements.push_back(statement);
     }
   }
   for (const std::string &statement : statements)
@@ -3681,10 +3951,13 @@ bool Daemon::apply_recompute(View *view, const std::vector<size_t> &changed,
       return true;
   if (!view->transactional)
     torn= true;
-  return exec("DELETE `mvv` FROM " + view->name + " AS `mvv` JOIN (SELECT "
-              "DISTINCT * FROM " + view->rg + ") AS `mvd` ON " +
-              group_match(def), error) ||
-         recompute_groups(*view, error);
+  const std::string changed_from= " FROM " + view->name + " AS `mvv` JOIN "
+                                  "(SELECT DISTINCT * FROM " + view->rg +
+                                  ") AS `mvd` ON " + group_match(def);
+  return capture_rows(view, "`mvv`.", changed_from, "-1", error) ||
+         exec("DELETE `mvv`" + changed_from, error) ||
+         recompute_groups(*view, error) ||
+         capture_rows(view, "`mvv`.", changed_from, "1", error);
 }
 
 
@@ -3718,7 +3991,12 @@ bool Daemon::apply_agg_once(View *view, bool commit, Sql_error *error,
     *why= "its position is not in the binary log";
     return false;
   }
-  if (!is_after(batch.end, view->pos))
+  bool hidden_rows= false;
+  for (const Mview_table &table : def.tables)
+    if (const View *hidden= hidden_view(table))
+      hidden_rows|= hidden->changed_count > 0;
+  const bool newer= is_after(batch.end, view->pos);
+  if (!newer && !hidden_rows)
     return commit && end_transaction(true, error);  // it has all of the batch
 
   for (const std::string *table : {&view->gd, &view->gs, &view->nv, &view->rg})
@@ -3753,6 +4031,8 @@ bool Daemon::apply_agg_once(View *view, bool commit, Sql_error *error,
     if (*outcome != Outcome::DONE)
       return false;
   }
+  if (!newer)
+    return false;
   if (exec("UPDATE " + view->state_table + " SET binlog_file = _utf8mb4 X'" +
            to_hex(batch.end.file) + "', binlog_pos = " +
            std::to_string(batch.end.pos), error))
@@ -3817,16 +4097,218 @@ Result Daemon::apply_agg_view(View *view, bool allow_defer, bool *waits)
 }
 
 /* ------------------------------------------------------------------ */
+/* Trees of views                                                      */
+/* ------------------------------------------------------------------ */
+
+/*
+  A view with common table expressions or derived tables is a tree of views:
+  each of these is a hidden view, whose table the views above it read as a
+  base table (Mview_def::hidden_views).
+
+  The daemon changes all the views of a tree in one transaction, a view after
+  the views that it reads. The binary log has no rows of the tables of hidden
+  views. So before the daemon deletes rows of a hidden view, and after it has
+  inserted the new ones, it copies them to a temporary table (changed_rows),
+  with the sign that they have in a delta table. The views above take the
+  changes from there, where they take the changes of a base table from the
+  batch.
+
+  The table of a hidden view is never locked for a pin: only this transaction
+  changes it. All of the tree waits when a view of it needs locks on base
+  tables. The view of the user stands for the tree: it is what is refreshed,
+  what is stale, and what the state file knows.
+*/
+
+/** The table for the changed rows of a hidden view: the columns that the views
+    above it read */
+bool Daemon::ensure_changed_rows(View *view, Sql_error *error)
+{
+  auto table= tracked.find(view->key);
+  if (table == tracked.end())
+    return false;                               // nothing reads it
+  Mview_table columns;
+  columns.db= view->def.db;
+  columns.table= view->def.name;
+  for (unsigned ordinal : table->second.columns)
+    columns.ref_columns.push_back(table->second.base->columns[ordinal]);
+  exec("DROP TEMPORARY TABLE IF EXISTS " + view->changed_rows, NULL);
+  return create_delta_table(columns, view->changed_rows, error);
+}
+
+
+/**
+  Add rows of a hidden view to its changed rows.
+  @param alias  "`alias`." of its table in from
+  @param from   " FROM ..."
+  @param sign   "-1": the rows that will be deleted, "1": the new rows
+*/
+bool Daemon::capture_rows(View *view, const std::string &alias,
+                          const std::string &from, const char *sign,
+                          Sql_error *error)
+{
+  if (view->def.owner.empty())
+    return false;
+  String_vector columns;
+  const Tracked_table &table= tracked.at(view->key);
+  for (unsigned ordinal : table.columns)
+    columns.push_back(table.base->columns[ordinal]);
+  return exec("INSERT INTO " + view->changed_rows + " (" +
+              column_list(columns, "") + ", `mv$sign`) SELECT " +
+              column_list(columns, alias) + ", " + sign + from, error) ||
+         exec_number("SELECT COUNT(*) FROM " + view->changed_rows, error,
+                     &view->changed_count);
+}
+
+
+/**
+  One attempt to apply the batch to the views of a tree, in one transaction.
+  The caller rolls back if it fails, or if the outcome is not DONE.
+*/
+bool Daemon::apply_tree_once(View *root, Sql_error *error, Outcome *outcome,
+                             std::string *why)
+{
+  const LEX_CSTRING db= {root->def.db.data(), root->def.db.size()};
+  std::vector<View*> advanced_views;
+  *outcome= Outcome::DONE;
+  thd->set_db(&db);
+  /* The temporary tables first: ALTER TABLE ends a transaction */
+  for (View *view : root->tree)
+  {
+    const bool hidden= view != root;
+    /* These drop all the temporary tables of the view if it is not ready */
+    const bool make= !view->tmp_ready;
+    if (view->def.is_aggregate ? ensure_agg_tables(view, error) :
+                                 ensure_key_table(view, error))
+      return true;
+    if (hidden && (make ? ensure_changed_rows(view, error) :
+                          exec("DELETE FROM " + view->changed_rows, error)))
+      return true;
+    view->changed_count= 0;
+  }
+  if (end_transaction(true, error) ||
+      /* A REFRESH locks the view first, too */
+      exec("SELECT 1 FROM " + root->name + " LIMIT 0", error))
+    return true;
+
+  for (View *view : root->tree)
+  {
+    if (view->def.is_aggregate)
+    {
+      bool advanced;
+      if (apply_agg_once(view, false, error, outcome, why, &advanced))
+        return true;
+      if (*outcome == Outcome::NEED_PIN)
+        view->force_pin= true;
+      if (*outcome != Outcome::DONE)
+        return false;
+      if (advanced)
+        advanced_views.push_back(view);
+      continue;
+    }
+    std::vector<Key_sets> keys;
+    make_key_sets(*view, &keys);
+    bool empty= true;
+    for (size_t t= 0; t < keys.size(); t++)
+    {
+      if (!keys[t].problem.empty())
+      {
+        *outcome= Outcome::NEED_REFRESH;
+        *why= keys[t].problem;
+        return false;
+      }
+      const View *hidden= hidden_view(view->def.tables[t]);
+      empty&= keys[t].empty() && !(hidden && hidden->changed_count);
+    }
+    if (!empty && apply_join_once(view, keys, error, why))
+      return true;
+    if (!why->empty())
+    {
+      *outcome= Outcome::NEED_REFRESH;
+      return false;
+    }
+  }
+  if (end_transaction(true, error))
+    return true;
+  torn= false;
+  for (View *view : advanced_views)
+  {
+    view->pos= batch.end;
+    view->force_pin= false;
+  }
+  return false;
+}
+
+
+Result Daemon::apply_tree(View *root, bool allow_defer, bool *waits)
+{
+  bool new_rows= false, follow= false;
+  for (const View *view : root->tree)
+  {
+    new_rows|= has_new_rows(*view);
+    if (!view->def.is_aggregate)
+      continue;
+    if (!position_usable(*view))
+      return refresh_view(root, "its position is not in the binary log");
+    follow|= view->pos.file != batch.end.file;
+  }
+  if (new_rows && needs_lock(*root))
+  {
+    for (const View *view : root->tree)
+    {
+      if (needs_lock_alone(*view) && !is_pinned(*view))
+      {
+        *waits= true;
+        return allow_defer ? Result::OK : Result::REPIN;
+      }
+    }
+  }
+  uint attempt= 0;
+  while (new_rows || follow)
+  {
+    Sql_error error;
+    Outcome outcome;
+    std::string why;
+    if (!apply_tree_once(root, &error, &outcome, &why))
+    {
+      if (outcome == Outcome::DONE)
+        break;
+      end_transaction(false);
+      if (outcome == Outcome::NEED_REFRESH)
+        return refresh_view(root, why);
+      if (torn)
+        return refresh_view(root, "an update of it cannot be undone");
+      *waits= true;
+      return allow_defer ? Result::OK : Result::REPIN;
+    }
+    for (View *view : root->tree)
+      view->tmp_ready= false;                   // made again
+    bool give_up;
+    const Result next= after_error(error, &attempt, &give_up, "the update",
+                                   *root);
+    if (torn && next != Result::STOP)
+      return refresh_view(root, "an update of it failed and cannot be undone");
+    if (next != Result::OK)
+      return next;
+    if (give_up)
+      return refresh_view(root, "its changes could not be applied");
+  }
+  for (View *view : root->tree)
+    view->applied_trx= (unsigned) batch.trx_ends.size();
+  return Result::OK;
+}
+
+/* ------------------------------------------------------------------ */
 /* Locking of base tables                                              */
 /* ------------------------------------------------------------------ */
 
 bool Daemon::is_pinned(const View &view) const
 {
-  if (snapshot_open)
+  if (snapshot_open && view.tree.empty() && view.def.owner.empty())
     return std::find(snapshot_views.begin(), snapshot_views.end(), &view) !=
            snapshot_views.end();
+  /* Nobody else changes the tables of hidden views */
   for (const Mview_table &table : view.def.tables)
-    if (!pinned_tables.count({table.db, table.table}))
+    if (!table.hidden && !pinned_tables.count({table.db, table.table}))
       return false;
   return true;
 }
@@ -3837,16 +4319,49 @@ void Daemon::tables_to_pin(Table_names *tables) const
 {
   if (!batch.has_end || !views_loaded)
     return;
+  auto add= [&](const View &view)
+  {
+    if (needs_lock_alone(view) &&
+        (!view.def.is_aggregate || position_usable(view)))
+      for (const Mview_table &table : view.def.tables)
+        if (!table.hidden)
+          tables->insert({table.db, table.table});
+  };
   for (const View &view : views)
   {
-    if (!view.maintained || view.needs_refresh ||
-        !(view.def.is_aggregate ? reads_base_tables(view) &&
-                                  position_usable(view) && has_new_rows(view) :
-                                  join_needs_pin(view)))
+    if (!view.maintained || view.needs_refresh)
       continue;
-    for (const Mview_table &table : view.def.tables)
-      tables->insert({table.db, table.table});
+    if (view.tree.empty())
+      add(view);
+    for (const View *member : view.tree)
+      add(*member);
   }
+}
+
+
+/**
+  Does the view have changes that can be applied only with its base tables
+  locked
+*/
+bool Daemon::needs_lock(const View &view) const
+{
+  bool res= view.tree.empty() && needs_lock_alone(view);
+  for (const View *member : view.tree)
+    res= res || needs_lock_alone(*member);
+  return res;
+}
+
+
+/** As above, for one view of a tree */
+bool Daemon::needs_lock_alone(const View &view) const
+{
+  bool base_table= false;
+  for (const Mview_table &table : view.def.tables)
+    base_table|= !table.hidden;
+  return base_table &&
+         (view.def.is_aggregate ? reads_base_tables(view) &&
+                                  has_new_rows(view) :
+                                  join_needs_pin(view));
 }
 
 
@@ -4000,17 +4515,13 @@ void Daemon::begin_snapshot()
   snapshot_views.clear();
   for (View &view : views)
   {
-    if (!view.maintained || view.needs_refresh)
+    if (!view.maintained || view.needs_refresh || !needs_lock(view))
       continue;
-    if (!view.def.is_aggregate)
-      others|= join_needs_pin(view);
-    else if (reads_base_tables(view) && has_new_rows(view))
-    {
-      if (view.snapshot_class && !view.no_snapshot)
-        snapshot_views.push_back(&view);
-      else
-        others= true;
-    }
+    if (view.def.is_aggregate && view.tree.empty() && view.snapshot_class &&
+        !view.no_snapshot)
+      snapshot_views.push_back(&view);
+    else
+      others= true;
   }
   if (snapshot_views.empty())
     return;
@@ -4131,8 +4642,14 @@ bool Daemon::wait_for_xa_commits()
 Result Daemon::apply_view(View *view, bool allow_defer, bool *waits)
 {
   bool refresh= batch.changes.refresh_all;
-  for (const Mview_table &table : view->def.tables)
-    refresh|= batch.changes.refresh_tables.count({table.db, table.table}) > 0;
+  auto look= [&](const View &member)
+  {
+    for (const Mview_table &table : member.def.tables)
+      refresh|= batch.changes.refresh_tables.count({table.db, table.table}) > 0;
+  };
+  look(*view);
+  for (const View *member : view->tree)
+    look(*member);
   if (view->needs_refresh)
     return refresh_view(view, "it was not followed until now");
   if (refresh && !is_refreshed(*view))
@@ -4140,6 +4657,8 @@ Result Daemon::apply_view(View *view, bool allow_defer, bool *waits)
                         "log does not describe by rows");
   if (!batch.has_end)
     return Result::OK;
+  if (!view->tree.empty())
+    return apply_tree(view, allow_defer, waits);
   return view->def.is_aggregate ? apply_agg_view(view, allow_defer, waits) :
                                   apply_join_view(view, allow_defer, waits);
 }
@@ -4192,10 +4711,7 @@ Result Daemon::apply_batch(bool allow_defer)
   {
     if (!view.maintained && !view.needs_refresh)
       continue;
-    const bool needs_lock= !pin_tickets.empty() &&
-      (view.def.is_aggregate ? reads_base_tables(view) && has_new_rows(view) :
-                               join_needs_pin(view));
-    if (needs_lock)
+    if (!pin_tickets.empty() && needs_lock(view))
       order.insert(order.begin() + locked_views++, &view);
     else
       order.push_back(&view);
@@ -4323,8 +4839,13 @@ void Daemon::run(void *stack_base)
         /* The positions of aggregate views follow to the next file */
         bool behind= false;
         for (const View &view : views)
+        {
           behind|= view.maintained && view.def.is_aggregate &&
                    view.pos.file != saved.file;
+          for (const View *member : view.tree)
+            behind|= view.maintained && member->def.is_aggregate &&
+                     member->pos.file != saved.file;
+        }
         if (!behind)
           continue;
         batch.end= saved;

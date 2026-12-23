@@ -1,0 +1,29 @@
+SET default_storage_engine=InnoDB;
+#
+# A view with a common table expression that the MVIEW_REFRESH daemon
+# maintains: it and its hidden view answer queries while they are current
+#
+call mtr.add_suppression("MVIEW_REFRESH");
+CREATE TABLE sales (id INT PRIMARY KEY, item INT NOT NULL, qty INT NOT NULL);
+INSERT INTO sales VALUES (1, 1, 5), (2, 1, 6), (3, 2, 7), (4, 3, 8);
+CREATE MATERIALIZED VIEW v AS WITH q AS (SELECT item, SUM(qty) AS total FROM sales GROUP BY item) SELECT COUNT(*) AS items, SUM(total) AS total, MAX(total) AS best FROM q;
+WITH q AS (SELECT item, SUM(qty) AS total FROM sales GROUP BY item) SELECT COUNT(*) AS items, SUM(total) AS total, MAX(total) AS best FROM q;
+# rewritten: SELECT `items` AS `items`, `total` AS `total`, `best` AS `best` FROM `test`.`v`
+INSERT INTO sales VALUES (5, 4, 100), (6, 2, 1);
+DELETE FROM sales WHERE id = 4;
+WITH q AS (SELECT item, SUM(qty) AS total FROM sales GROUP BY item) SELECT COUNT(*) AS items, SUM(total) AS total, MAX(total) AS best FROM q;
+# rewritten: SELECT `items` AS `items`, `total` AS `total`, `best` AS `best` FROM `test`.`v`
+SELECT item, SUM(qty) FROM sales GROUP BY item;
+# rewritten: SELECT `v$mv_d1`.`mv$g0` AS `item`, `v$mv_d1`.`mv$s1` AS `SUM(qty)` FROM `test`.`v$mv_d1` `v$mv_d1` ORDER BY `v$mv_d1`.`mv$g0`
+# not while the daemon is paused
+SET GLOBAL mview_refresh_enabled= OFF;
+UPDATE sales SET qty= qty + 1;
+SELECT item, SUM(qty) FROM sales GROUP BY item;
+# not rewritten
+WITH q AS (SELECT item, SUM(qty) AS total FROM sales GROUP BY item) SELECT COUNT(*) AS items, SUM(total) AS total, MAX(total) AS best FROM q;
+# not rewritten
+SET GLOBAL mview_refresh_enabled= ON;
+WITH q AS (SELECT item, SUM(qty) AS total FROM sales GROUP BY item) SELECT COUNT(*) AS items, SUM(total) AS total, MAX(total) AS best FROM q;
+# rewritten: SELECT `items` AS `items`, `total` AS `total`, `best` AS `best` FROM `test`.`v`
+DROP MATERIALIZED VIEW v;
+DROP TABLE sales;

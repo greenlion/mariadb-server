@@ -1,0 +1,36 @@
+--source include/have_innodb.inc
+--source include/no_protocol.inc
+SET default_storage_engine=InnoDB;
+--echo #
+--echo # A view with a common table expression that the MVIEW_REFRESH daemon
+--echo # maintains: it and its hidden view answer queries while they are current
+--echo #
+--source include/have_binlog_format_row.inc
+call mtr.add_suppression("MVIEW_REFRESH");
+--let $q_check = ../include/check.inc
+CREATE TABLE sales (id INT PRIMARY KEY, item INT NOT NULL, qty INT NOT NULL);
+INSERT INTO sales VALUES (1, 1, 5), (2, 1, 6), (3, 2, 7), (4, 3, 8);
+--let $view_query = WITH q AS (SELECT item, SUM(qty) AS total FROM sales GROUP BY item) SELECT COUNT(*) AS items, SUM(total) AS total, MAX(total) AS best FROM q
+eval CREATE MATERIALIZED VIEW v AS $view_query;
+--let $mvr_query = $view_query
+--source ../include/wait.inc
+--source $q_check
+INSERT INTO sales VALUES (5, 4, 100), (6, 2, 1);
+DELETE FROM sales WHERE id = 4;
+--source ../include/sync.inc
+--source $q_check
+--let $mvr_query = SELECT item, SUM(qty) FROM sales GROUP BY item
+--source $q_check
+--echo # not while the daemon is paused
+SET GLOBAL mview_refresh_enabled= OFF;
+--let $wait_condition= SELECT VARIABLE_VALUE = 'paused' FROM information_schema.global_status WHERE VARIABLE_NAME = 'Mview_refresh_state'
+--source include/wait_condition.inc
+UPDATE sales SET qty= qty + 1;
+--source $q_check
+--let $mvr_query = $view_query
+--source $q_check
+SET GLOBAL mview_refresh_enabled= ON;
+--source ../include/wait.inc
+--source $q_check
+DROP MATERIALIZED VIEW v;
+DROP TABLE sales;

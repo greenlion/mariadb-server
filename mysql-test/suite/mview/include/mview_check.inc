@@ -6,7 +6,7 @@
 # of a query block of a set operation
 SET @mv_saved_sql_mode = @@sql_mode;
 SET sql_mode = '';
---let $mv_diff = `SELECT COUNT(*) FROM ((SELECT * FROM $mv_view EXCEPT ALL $mv_select) UNION ALL ($mv_select EXCEPT ALL SELECT * FROM $mv_view)) AS mv_difference`
+--let $mv_diff = `SELECT COUNT(*) FROM ((SELECT * FROM $mv_view EXCEPT ALL SELECT * FROM ($mv_select) mv_q1) UNION ALL (SELECT * FROM ($mv_select) mv_q2 EXCEPT ALL SELECT * FROM $mv_view)) AS mv_difference`
 --let $mv_rows = `SELECT COUNT(*) FROM $mv_view`
 SET sql_mode = @mv_saved_sql_mode;
 --enable_query_log

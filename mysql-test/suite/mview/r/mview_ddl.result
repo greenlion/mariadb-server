@@ -189,15 +189,10 @@ ERROR HY000: The definition of the materialized view is not supported: subquerie
 CREATE MATERIALIZED VIEW mv7 AS
 SELECT t1.id FROM t1 JOIN t2 ON t2.t1_id = t1.id AND EXISTS (SELECT 1 FROM t2);
 ERROR HY000: The definition of the materialized view is not supported: subqueries
-# Derived tables and common table expressions
-CREATE MATERIALIZED VIEW mv7 AS SELECT d.id FROM (SELECT id FROM t1) AS d;
-ERROR HY000: The definition of the materialized view is not supported: derived tables
-CREATE MATERIALIZED VIEW mv7 AS
-WITH c (x) AS (SELECT id FROM t1) SELECT x FROM c;
-ERROR HY000: The definition of the materialized view is not supported: common table expressions
+# Derived tables and common table expressions: see mview_cte.test
 CREATE MATERIALIZED VIEW mv7 AS
 WITH RECURSIVE c AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM c WHERE n < 3) SELECT t1.id FROM t1, c;
-ERROR HY000: The definition of the materialized view is not supported: common table expressions
+ERROR HY000: The definition of the materialized view is not supported: recursive common table expressions
 CREATE MATERIALIZED VIEW mv7 AS
 SELECT j.x FROM t1, JSON_TABLE('[1]', '$[*]' COLUMNS (x INT PATH '$')) AS j;
 ERROR HY000: The definition of the materialized view is not supported: table functions
@@ -283,9 +278,16 @@ CREATE MATERIALIZED VIEW mv7 (`MV$y`) AS SELECT id FROM t1;
 ERROR 42000: Incorrect column name 'MV$y'
 CREATE MATERIALIZED VIEW mv7 (x) AS SELECT id, a FROM t1;
 ERROR HY000: View's SELECT and view's field list have different column counts
-# A name that the select list has twice: as for CREATE VIEW
+# A name that the select list has twice: the later column gets a number
 CREATE MATERIALIZED VIEW mv7 AS SELECT id, id, a AS id_2 FROM t1;
-ERROR 42S21: Duplicate column name 'id'
+Warnings:
+Note	1060	Column 2 of the materialized view is named 'id_3': its name is the name of an earlier column
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the binary log is not enabled (--log-bin)
+SHOW CREATE MATERIALIZED VIEW mv7;
+Materialized View	Create Materialized View
+mv7	CREATE MATERIALIZED VIEW `mv7` (`id`, `id_3`, `id_2`) ENGINE=MyISAM REFRESH SYNCHRONOUS AS select `test`.`t1`.`id` AS `id`,`test`.`t1`.`id` AS `id_3`,`test`.`t1`.`a` AS `id_2` from `test`.`t1`
+DROP MATERIALIZED VIEW mv7;
+# Not the names of a list of columns
 CREATE MATERIALIZED VIEW mv7 (x, X) AS SELECT id, a FROM t1;
 ERROR 42S21: Duplicate column name 'X'
 # Nothing is left of a statement that failed

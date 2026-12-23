@@ -283,6 +283,49 @@ static void destroy_session(THD *thd)
 }
 
 
+/** Add a view with common table expressions or derived tables, unless a hidden
+    view of it cannot be used */
+static void
+add_text_view(const Mview_def &def,
+              const std::map<std::pair<std::string, std::string>,
+                             const Mview_def*> &views, Registry *registry)
+{
+  Text_view view;
+  view.db= def.db;
+  view.name= def.name;
+  view.epoch= def.epoch;
+  view.refresh_mode= def.refresh_mode;
+  view.query_db= def.query_db;
+  view.query_settings= def.query_settings;
+  view.columns= def.user_columns;
+  if (def.query_text.empty() ||
+      normalize_text(def.query_text.data(), def.query_text.size(), &view.text))
+    return;
+  std::vector<const Mview_def*> members(1, &def);
+  for (const std::string &name : def.hidden_views)
+  {
+    auto hidden= views.find({def.db, name});
+    if (hidden == views.end() || hidden->second->unfilled ||
+        !hidden->second->problem.empty() ||
+        hidden->second->epoch != def.epoch)
+      return;
+    members.push_back(hidden->second);
+  }
+  for (const Mview_def *member : members)
+  {
+    view.time_zone_dependent|= member->time_zone_dependent;
+    for (const Mview_table &table : member->tables)
+    {
+      if (table.hidden)
+        continue;
+      view.tables.insert({table.db, table.table});
+      registry->intern(table.db + "." + table.table);
+    }
+  }
+  registry->text_views.push_back(std::move(view));
+}
+
+
 /** Load and analyse every view; empty on failure */
 static std::shared_ptr<Registry> load_registry(THD *thd)
 {
@@ -307,9 +350,17 @@ static std::shared_ptr<Registry> load_registry(THD *thd)
   }
 
   Catalog catalog(thd, &registry->foreign_keys);
+  std::map<std::pair<std::string, std::string>, const Mview_def*> by_name;
+  for (const Mview_def &def : defs)
+    by_name[{def.db, def.name}]= &def;
   for (const Mview_def &def : defs)
   {
     if (def.unfilled || !def.problem.empty())
+      continue;
+    if (!def.hidden_views.empty())
+      add_text_view(def, by_name, registry.get());
+    if (std::any_of(def.tables.begin(), def.tables.end(),
+                    [](const Mview_table &table) { return table.hidden; }))
       continue;
     View view;
     std::string why;
@@ -343,8 +394,9 @@ static void *loader_main(void *)
     if (registry)
     {
       st_loads++;
-      st_views= registry->views.size();
-      no_views_version= registry->views.empty() ? registry->version :
+      st_views= registry->views.size() + registry->text_views.size();
+      no_views_version= registry->views.empty() &&
+                        registry->text_views.empty() ? registry->version :
                         ~(uint64_t) 0;
       loader.current= registry;
     }
@@ -553,7 +605,7 @@ bool Rewriter::rewrite(THD *thd, LEX *lex, const char *text, size_t length,
       result->try_again= true;
       return false;
     }
-    if (registry->views.empty())
+    if (registry->views.empty() && registry->text_views.empty())
       return false;
     notes.clear();
     *result= Mview_rewrite();

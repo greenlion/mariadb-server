@@ -1,0 +1,36 @@
+--echo #
+--echo # Materialized views with common table expressions and derived tables on a
+--echo # replica: it builds them and their hidden views from its own tables
+--echo #
+--source include/have_innodb.inc
+--source include/have_binlog_format_mixed_or_row.inc
+--source include/master-slave.inc
+CREATE TABLE t1 (id INT PRIMARY KEY, g INT, v INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30);
+CREATE MATERIALIZED VIEW mv ENGINE=InnoDB REFRESH MANUAL AS
+  WITH q AS (SELECT g, SUM(v) AS s FROM t1 GROUP BY g)
+  SELECT t1.id, q.s, d.n FROM t1 JOIN q ON q.g = t1.g, (SELECT COUNT(*) AS n FROM q) d;
+--sync_slave_with_master
+SELECT * FROM mv ORDER BY id;
+SHOW TABLES;
+--connection master
+INSERT INTO t1 VALUES (4, 3, 40);
+REFRESH MATERIALIZED VIEW mv;
+SELECT * FROM mv ORDER BY id;
+--sync_slave_with_master
+SELECT * FROM mv ORDER BY id;
+--connection master
+--replace_regex /(materialized views now: ).*/\1REASON/
+ALTER MATERIALIZED VIEW mv REFRESH SYNCHRONOUS;
+--let $gtid= `SELECT @@global.gtid_binlog_pos`
+--sync_slave_with_master
+SHOW CREATE MATERIALIZED VIEW mv;
+--disable_query_log
+eval SELECT @@global.gtid_slave_pos = '$gtid' AS same_position;
+--enable_query_log
+--connection master
+DROP MATERIALIZED VIEW mv;
+DROP TABLE t1;
+--sync_slave_with_master
+SHOW TABLES;
+--source include/rpl_end.inc

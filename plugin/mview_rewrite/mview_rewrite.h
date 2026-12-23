@@ -487,11 +487,44 @@ private:
 /* Registry                                                            */
 /* ------------------------------------------------------------------ */
 
+/**
+  A view with common table expressions or derived tables. It reads the tables
+  of hidden views, which no statement has, so it is not matched table by table:
+  a statement whose text is the query of the view is answered by the view.
+  (Its hidden views that read base tables only are matched as other views.)
+*/
+struct Text_view
+{
+  std::string db;
+  std::string name;
+  uint64_t epoch{0};
+  Mview_refresh_mode refresh_mode{Mview_refresh_mode::MANUAL};
+  /// The view, or a hidden view of it
+  bool time_zone_dependent{false};
+  /// The query (normalize_text()), and what its meaning depends on
+  std::string text, query_db, query_settings;
+  /// The columns of the view, in the order of the select list
+  std::vector<std::string> columns;
+  /// The base tables of the view and of its hidden views
+  std::set<std::pair<std::string, std::string>> tables;
+};
+
+/**
+  The text of a query without what does not matter: comments and white space
+  are one space, reserved words and the names of aggregate functions are in
+  lower case, there is no semicolon at the end. The names of tables, columns
+  and so on stay as they are: they may be case sensitive.
+
+  @retval true  it has a comment that is executed, or optimizer hints
+*/
+bool normalize_text(const char *text, size_t length, std::string *result);
+
 /** The analysed views of one version of the registry of the server. */
 struct Registry
 {
   uint64_t version{0};
   std::vector<View> views;
+  std::vector<Text_view> text_views;
   Filter_tree tree;
   std::map<std::string, int> strings;  ///< interned keys
   Foreign_key_map foreign_keys;

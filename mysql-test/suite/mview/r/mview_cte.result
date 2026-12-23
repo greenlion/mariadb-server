@@ -1,0 +1,496 @@
+#
+# Materialized views with common table expressions and derived tables: each
+# of them is a hidden materialized view, the name of which is made from the
+# name of the view, and the view reads its table. CREATE, REFRESH, ALTER and DROP MATERIALIZED VIEW.
+#
+# the inventory query (TPC-DS q39): a common table expression that is
+# read twice, over a derived table that is an aggregation of a join
+CREATE MATERIALIZED VIEW mv_inv ENGINE=InnoDB REFRESH MANUAL AS with inv as (select w_warehouse_name,w_warehouse_sk,i_item_sk,d_moy ,stdev,mean, case mean when 0 then null else stdev/mean end cov from(select w_warehouse_name,w_warehouse_sk,i_item_sk,d_moy ,stddev_samp(inv_quantity_on_hand) stdev,avg(inv_quantity_on_hand) mean from inventory ,item ,warehouse ,date_dim where inv_item_sk = i_item_sk and inv_warehouse_sk = w_warehouse_sk and inv_date_sk = d_date_sk and d_year =2001 group by w_warehouse_name,w_warehouse_sk,i_item_sk,d_moy) foo where case mean when 0 then 0 else stdev/mean end > 1) select inv1.w_warehouse_sk,inv1.i_item_sk,inv1.d_moy,inv1.mean, inv1.cov ,inv2.w_warehouse_sk,inv2.i_item_sk,inv2.d_moy,inv2.mean, inv2.cov from inv inv1,inv inv2 where inv1.i_item_sk = inv2.i_item_sk and inv1.w_warehouse_sk =  inv2.w_warehouse_sk and inv1.d_moy=1;
+Warnings:
+Note	1060	Column 6 of the materialized view is named 'w_warehouse_sk_2': its name is the name of an earlier column
+Note	1060	Column 7 of the materialized view is named 'i_item_sk_2': its name is the name of an earlier column
+Note	1060	Column 8 of the materialized view is named 'd_moy_2': its name is the name of an earlier column
+Note	1060	Column 9 of the materialized view is named 'mean_2': its name is the name of an earlier column
+Note	1060	Column 10 of the materialized view is named 'cov_2': its name is the name of an earlier column
+# mv_inv: 313 rows, 0 differ from the defining SELECT
+# the hidden views: the derived table and the common table expression
+SELECT table_name FROM information_schema.tables WHERE table_schema = 'test' AND table_name NOT IN ('inventory', 'item', 'warehouse', 'date_dim') ORDER BY table_name;
+table_name
+mv_inv
+mv_inv$mv_d1
+mv_inv$mv_d1$mv_state
+mv_inv$mv_d2
+# the definition has the queries of the hidden views; it makes the same view
+SHOW CREATE MATERIALIZED VIEW mv_inv;
+Materialized View	Create Materialized View
+mv_inv	CREATE MATERIALIZED VIEW `mv_inv` (`w_warehouse_sk`, `i_item_sk`, `d_moy`, `mean`, `cov`, `w_warehouse_sk_2`, `i_item_sk_2`, `d_moy_2`, `mean_2`, `cov_2`) ENGINE=InnoDB REFRESH MANUAL AS select `inv1`.`w_warehouse_sk` AS `w_warehouse_sk`,`inv1`.`i_item_sk` AS `i_item_sk`,`inv1`.`d_moy` AS `d_moy`,`inv1`.`mean` AS `mean`,`inv1`.`cov` AS `cov`,`inv2`.`w_warehouse_sk` AS `w_warehouse_sk_2`,`inv2`.`i_item_sk` AS `i_item_sk_2`,`inv2`.`d_moy` AS `d_moy_2`,`inv2`.`mean` AS `mean_2`,`inv2`.`cov` AS `cov_2` from (select `foo`.`w_warehouse_name` AS `w_warehouse_name`,`foo`.`w_warehouse_sk` AS `w_warehouse_sk`,`foo`.`i_item_sk` AS `i_item_sk`,`foo`.`d_moy` AS `d_moy`,`foo`.`stdev` AS `stdev`,`foo`.`mean` AS `mean`,case `foo`.`mean` when 0 then NULL else `foo`.`stdev` / `foo`.`mean` end AS `cov` from (select `test`.`warehouse`.`w_warehouse_name` AS `w_warehouse_name`,`test`.`warehouse`.`w_warehouse_sk` AS `w_warehouse_sk`,`test`.`item`.`i_item_sk` AS `i_item_sk`,`test`.`date_dim`.`d_moy` AS `d_moy`,stddev_samp(`test`.`inventory`.`inv_quantity_on_hand`) AS `stdev`,avg(`test`.`inventory`.`inv_quantity_on_hand`) AS `mean` from `test`.`inventory` join `test`.`item` join `test`.`warehouse` join `test`.`date_dim` where `test`.`inventory`.`inv_item_sk` = `test`.`item`.`i_item_sk` and `test`.`inventory`.`inv_warehouse_sk` = `test`.`warehouse`.`w_warehouse_sk` and `test`.`inventory`.`inv_date_sk` = `test`.`date_dim`.`d_date_sk` and `test`.`date_dim`.`d_year` = 2001 group by `test`.`warehouse`.`w_warehouse_name`,`test`.`warehouse`.`w_warehouse_sk`,`test`.`item`.`i_item_sk`,`test`.`date_dim`.`d_moy`) `foo` where case `foo`.`mean` when 0 then 0 else `foo`.`stdev` / `foo`.`mean` end > 1) `inv1` join (select `foo`.`w_warehouse_name` AS `w_warehouse_name`,`foo`.`w_warehouse_sk` AS `w_warehouse_sk`,`foo`.`i_item_sk` AS `i_item_sk`,`foo`.`d_moy` AS `d_moy`,`foo`.`stdev` AS `stdev`,`foo`.`mean` AS `mean`,case `foo`.`mean` when 0 then NULL else `foo`.`stdev` / `foo`.`mean` end AS `cov` from (select `test`.`warehouse`.`w_warehouse_name` AS `w_warehouse_name`,`test`.`warehouse`.`w_warehouse_sk` AS `w_warehouse_sk`,`test`.`item`.`i_item_sk` AS `i_item_sk`,`test`.`date_dim`.`d_moy` AS `d_moy`,stddev_samp(`test`.`inventory`.`inv_quantity_on_hand`) AS `stdev`,avg(`test`.`inventory`.`inv_quantity_on_hand`) AS `mean` from `test`.`inventory` join `test`.`item` join `test`.`warehouse` join `test`.`date_dim` where `test`.`inventory`.`inv_item_sk` = `test`.`item`.`i_item_sk` and `test`.`inventory`.`inv_warehouse_sk` = `test`.`warehouse`.`w_warehouse_sk` and `test`.`inventory`.`inv_date_sk` = `test`.`date_dim`.`d_date_sk` and `test`.`date_dim`.`d_year` = 2001 group by `test`.`warehouse`.`w_warehouse_name`,`test`.`warehouse`.`w_warehouse_sk`,`test`.`item`.`i_item_sk`,`test`.`date_dim`.`d_moy`) `foo` where case `foo`.`mean` when 0 then 0 else `foo`.`stdev` / `foo`.`mean` end > 1) `inv2` where `inv1`.`i_item_sk` = `inv2`.`i_item_sk` and `inv1`.`w_warehouse_sk` = `inv2`.`w_warehouse_sk` and `inv1`.`d_moy` = 1
+# mv_again: 313 rows, 0 differ from the defining SELECT
+SELECT table_name FROM information_schema.tables WHERE table_schema = 'test' AND table_name NOT IN ('inventory', 'item', 'warehouse', 'date_dim') ORDER BY table_name;
+table_name
+mv_again
+mv_again$mv_d1
+mv_again$mv_d1$mv_state
+mv_again$mv_d2
+mv_inv
+mv_inv$mv_d1
+mv_inv$mv_d1$mv_state
+mv_inv$mv_d2
+SHOW CREATE MATERIALIZED VIEW mv_again;
+Materialized View	Create Materialized View
+mv_again	CREATE MATERIALIZED VIEW `mv_again` (`w_warehouse_sk`, `i_item_sk`, `d_moy`, `mean`, `cov`, `w_warehouse_sk_2`, `i_item_sk_2`, `d_moy_2`, `mean_2`, `cov_2`) ENGINE=InnoDB REFRESH MANUAL AS select `inv1`.`w_warehouse_sk` AS `w_warehouse_sk`,`inv1`.`i_item_sk` AS `i_item_sk`,`inv1`.`d_moy` AS `d_moy`,`inv1`.`mean` AS `mean`,`inv1`.`cov` AS `cov`,`inv2`.`w_warehouse_sk` AS `w_warehouse_sk_2`,`inv2`.`i_item_sk` AS `i_item_sk_2`,`inv2`.`d_moy` AS `d_moy_2`,`inv2`.`mean` AS `mean_2`,`inv2`.`cov` AS `cov_2` from ((select `foo`.`w_warehouse_name` AS `w_warehouse_name`,`foo`.`w_warehouse_sk` AS `w_warehouse_sk`,`foo`.`i_item_sk` AS `i_item_sk`,`foo`.`d_moy` AS `d_moy`,`foo`.`stdev` AS `stdev`,`foo`.`mean` AS `mean`,case `foo`.`mean` when 0 then NULL else `foo`.`stdev` / `foo`.`mean` end AS `cov` from (select `test`.`warehouse`.`w_warehouse_name` AS `w_warehouse_name`,`test`.`warehouse`.`w_warehouse_sk` AS `w_warehouse_sk`,`test`.`item`.`i_item_sk` AS `i_item_sk`,`test`.`date_dim`.`d_moy` AS `d_moy`,stddev_samp(`test`.`inventory`.`inv_quantity_on_hand`) AS `stdev`,avg(`test`.`inventory`.`inv_quantity_on_hand`) AS `mean` from (((`test`.`inventory` join `test`.`item`) join `test`.`warehouse`) join `test`.`date_dim`) where `test`.`inventory`.`inv_item_sk` = `test`.`item`.`i_item_sk` and `test`.`inventory`.`inv_warehouse_sk` = `test`.`warehouse`.`w_warehouse_sk` and `test`.`inventory`.`inv_date_sk` = `test`.`date_dim`.`d_date_sk` and `test`.`date_dim`.`d_year` = 2001 group by `test`.`warehouse`.`w_warehouse_name`,`test`.`warehouse`.`w_warehouse_sk`,`test`.`item`.`i_item_sk`,`test`.`date_dim`.`d_moy`) `foo` where case `foo`.`mean` when 0 then 0 else `foo`.`stdev` / `foo`.`mean` end > 1) `inv1` join (select `foo`.`w_warehouse_name` AS `w_warehouse_name`,`foo`.`w_warehouse_sk` AS `w_warehouse_sk`,`foo`.`i_item_sk` AS `i_item_sk`,`foo`.`d_moy` AS `d_moy`,`foo`.`stdev` AS `stdev`,`foo`.`mean` AS `mean`,case `foo`.`mean` when 0 then NULL else `foo`.`stdev` / `foo`.`mean` end AS `cov` from (select `test`.`warehouse`.`w_warehouse_name` AS `w_warehouse_name`,`test`.`warehouse`.`w_warehouse_sk` AS `w_warehouse_sk`,`test`.`item`.`i_item_sk` AS `i_item_sk`,`test`.`date_dim`.`d_moy` AS `d_moy`,stddev_samp(`test`.`inventory`.`inv_quantity_on_hand`) AS `stdev`,avg(`test`.`inventory`.`inv_quantity_on_hand`) AS `mean` from (((`test`.`inventory` join `test`.`item`) join `test`.`warehouse`) join `test`.`date_dim`) where `test`.`inventory`.`inv_item_sk` = `test`.`item`.`i_item_sk` and `test`.`inventory`.`inv_warehouse_sk` = `test`.`warehouse`.`w_warehouse_sk` and `test`.`inventory`.`inv_date_sk` = `test`.`date_dim`.`d_date_sk` and `test`.`date_dim`.`d_year` = 2001 group by `test`.`warehouse`.`w_warehouse_name`,`test`.`warehouse`.`w_warehouse_sk`,`test`.`item`.`i_item_sk`,`test`.`date_dim`.`d_moy`) `foo` where case `foo`.`mean` when 0 then 0 else `foo`.`stdev` / `foo`.`mean` end > 1) `inv2`) where `inv1`.`i_item_sk` = `inv2`.`i_item_sk` and `inv1`.`w_warehouse_sk` = `inv2`.`w_warehouse_sk` and `inv1`.`d_moy` = 1
+DROP MATERIALIZED VIEW mv_again;
+#
+# REFRESH MATERIALIZED VIEW fills the hidden views and the view
+#
+UPDATE inventory SET inv_quantity_on_hand = inv_quantity_on_hand + 300 WHERE inv_item_sk < 10;
+DELETE FROM inventory WHERE inv_item_sk = 20;
+SELECT COUNT(*) AS rows_before_refresh FROM mv_inv;
+rows_before_refresh
+313
+REFRESH MATERIALIZED VIEW mv_inv;
+# mv_inv: 210 rows, 0 differ from the defining SELECT
+#
+# A hidden view is refreshed, altered and dropped with its view only, and
+# its table is read only
+#
+REFRESH MATERIALIZED VIEW mv_inv$mv_d1;
+ERROR HY000: 'test.mv_inv$mv_d1' is the table of a common table expression or a derived table of materialized view 'mv_inv': it is refreshed, altered and dropped with that view
+ALTER MATERIALIZED VIEW mv_inv$mv_d1 REFRESH SYNCHRONOUS;
+ERROR HY000: 'test.mv_inv$mv_d1' is the table of a common table expression or a derived table of materialized view 'mv_inv': it is refreshed, altered and dropped with that view
+DROP MATERIALIZED VIEW mv_inv$mv_d1;
+ERROR HY000: 'test.mv_inv$mv_d1' is the table of a common table expression or a derived table of materialized view 'mv_inv': it is refreshed, altered and dropped with that view
+DROP MATERIALIZED VIEW mv_inv, mv_inv$mv_d1;
+ERROR HY000: 'test.mv_inv$mv_d1' is the table of a common table expression or a derived table of materialized view 'mv_inv': it is refreshed, altered and dropped with that view
+DELETE FROM mv_inv$mv_d1;
+ERROR HY000: Table 'test.mv_inv$mv_d1' is the storage of a materialized view and cannot be modified directly
+DROP TABLE mv_inv$mv_d1;
+ERROR HY000: 'test.mv_inv$mv_d1' is a materialized view, use DROP MATERIALIZED VIEW
+# another view cannot read it
+CREATE MATERIALIZED VIEW mv_other AS SELECT COUNT(*) AS c FROM mv_inv$mv_d1;
+ERROR HY000: Table 'test.mv_inv$mv_d1' cannot be used in a materialized view: it is a materialized view
+CREATE MATERIALIZED VIEW mv_other AS SELECT * FROM (SELECT COUNT(*) AS c FROM mv_inv$mv_d1) d;
+ERROR HY000: Table 'test.mv_inv$mv_d1' cannot be used in a materialized view: it is a materialized view
+#
+# ALTER MATERIALIZED VIEW changes the hidden views too
+#
+ALTER MATERIALIZED VIEW mv_inv REFRESH SYNCHRONOUS;
+SHOW CREATE MATERIALIZED VIEW mv_inv$mv_d2;
+Materialized View	Create Materialized View
+mv_inv$mv_d2	CREATE MATERIALIZED VIEW `mv_inv$mv_d2` (`w_warehouse_name`, `w_warehouse_sk`, `i_item_sk`, `d_moy`, `stdev`, `mean`, `cov`) ENGINE=InnoDB REFRESH SYNCHRONOUS
+ALTER MATERIALIZED VIEW mv_inv REFRESH MANUAL;
+SHOW CREATE MATERIALIZED VIEW mv_inv$mv_d2;
+Materialized View	Create Materialized View
+mv_inv$mv_d2	CREATE MATERIALIZED VIEW `mv_inv$mv_d2` (`w_warehouse_name`, `w_warehouse_sk`, `i_item_sk`, `d_moy`, `stdev`, `mean`, `cov`) ENGINE=InnoDB REFRESH MANUAL
+#
+# CREATE that does nothing, and CREATE that fails, leave nothing behind
+#
+CREATE MATERIALIZED VIEW IF NOT EXISTS mv_inv AS with inv as (select w_warehouse_name,w_warehouse_sk,i_item_sk,d_moy ,stdev,mean, case mean when 0 then null else stdev/mean end cov from(select w_warehouse_name,w_warehouse_sk,i_item_sk,d_moy ,stddev_samp(inv_quantity_on_hand) stdev,avg(inv_quantity_on_hand) mean from inventory ,item ,warehouse ,date_dim where inv_item_sk = i_item_sk and inv_warehouse_sk = w_warehouse_sk and inv_date_sk = d_date_sk and d_year =2001 group by w_warehouse_name,w_warehouse_sk,i_item_sk,d_moy) foo where case mean when 0 then 0 else stdev/mean end > 1) select inv1.w_warehouse_sk,inv1.i_item_sk,inv1.d_moy,inv1.mean, inv1.cov ,inv2.w_warehouse_sk,inv2.i_item_sk,inv2.d_moy,inv2.mean, inv2.cov from inv inv1,inv inv2 where inv1.i_item_sk = inv2.i_item_sk and inv1.w_warehouse_sk =  inv2.w_warehouse_sk and inv1.d_moy=1;
+Warnings:
+Note	1050	Table 'mv_inv' already exists
+ERROR 42S01: Table 'mv_inv' already exists
+DROP MATERIALIZED VIEW mv_inv;
+# the query of the view is not supported
+CREATE MATERIALIZED VIEW mv_bad AS SELECT d.i_item_sk FROM (SELECT i_item_sk FROM item) d ORDER BY d.i_item_sk;
+ERROR HY000: The definition of the materialized view is not supported: ORDER BY
+# the query of a derived table, and of a common table expression
+CREATE MATERIALIZED VIEW mv_bad AS SELECT d.i_item_sk FROM (SELECT i_item_sk FROM item LIMIT 3) d;
+ERROR HY000: The definition of the materialized view is not supported: LIMIT
+CREATE MATERIALIZED VIEW mv_bad AS
+WITH a AS (SELECT i_item_sk FROM item), b AS (SELECT i_item_sk FROM a UNION SELECT w_warehouse_sk FROM warehouse)
+SELECT a.i_item_sk FROM a JOIN b ON a.i_item_sk = b.i_item_sk;
+ERROR HY000: The definition of the materialized view is not supported: set operations (UNION, INTERSECT, EXCEPT)
+CREATE MATERIALIZED VIEW mv_bad AS
+WITH RECURSIVE c AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM c WHERE n < 3) SELECT i_item_sk FROM item, c;
+ERROR HY000: The definition of the materialized view is not supported: recursive common table expressions
+CREATE MATERIALIZED VIEW mv_bad AS SELECT i_item_sk, d.n FROM item, (SELECT 1 AS n) d;
+ERROR HY000: The definition of the materialized view is not supported: the SELECT has no tables
+CREATE MATERIALIZED VIEW mv_bad AS SELECT i_item_sk, d.n FROM item, (VALUES (1), (2)) d (n);
+ERROR HY000: The definition of the materialized view is not supported: set operations (UNION, INTERSECT, EXCEPT)
+CREATE MATERIALIZED VIEW mv_bad AS SELECT d.x FROM (SELECT i_item_sk AS x FROM item GROUP BY i_item_sk HAVING COUNT(*) > 1) d;
+ERROR HY000: The definition of the materialized view is not supported: HAVING (a table cannot hide groups)
+# a condition that is found when hidden views are made already
+CREATE MATERIALIZED VIEW mv_bad AS
+SELECT a.i, b.r FROM (SELECT i_item_sk AS i FROM item) a, (SELECT i_item_sk AS i, RAND() AS r FROM item) b WHERE a.i = b.i;
+ERROR HY000: The definition of the materialized view is not supported: 'rand()' is not deterministic or depends on the session
+# a column that the derived table does not have
+CREATE MATERIALIZED VIEW mv_bad AS SELECT d.nope FROM (SELECT i_item_sk FROM item) d;
+ERROR 42S22: Unknown column 'd.nope' in 'SELECT'
+CREATE MATERIALIZED VIEW mv_bad AS SELECT d.`mv$row_id2` FROM (SELECT i_item_sk FROM item) d;
+ERROR 42S22: Unknown column 'd.mv$row_id2' in 'SELECT'
+CREATE MATERIALIZED VIEW mv_bad AS SELECT d.x FROM (SELECT x FROM no_such_table) d;
+ERROR 42S02: Table 'test.no_such_table' doesn't exist
+# a subquery that is not a table of the FROM clause
+CREATE MATERIALIZED VIEW mv_bad AS
+SELECT d.i_item_sk FROM (SELECT i_item_sk FROM item) d WHERE d.i_item_sk IN (SELECT inv_item_sk FROM inventory);
+ERROR HY000: The definition of the materialized view is not supported: subqueries
+CREATE MATERIALIZED VIEW mv_bad AS
+WITH q AS (SELECT i_item_sk FROM item WHERE EXISTS (SELECT 1 FROM inventory)) SELECT q.i_item_sk FROM q;
+ERROR HY000: The definition of the materialized view is not supported: subqueries
+# a name that is too long with the names of the hidden views
+CREATE MATERIALIZED VIEW a23456789012345678901234567890123456789012345678901234567890 AS SELECT d.i_item_sk FROM (SELECT i_item_sk FROM item) d;
+ERROR 42000: Identifier name 'a23456789012345678901234567890123456789012345678901234567890$mv_d1' is too long
+# the table of a hidden view exists already
+CREATE TABLE mv_bad$mv_d2 (a INT);
+CREATE MATERIALIZED VIEW mv_bad AS
+SELECT a.i, b.i AS i2 FROM (SELECT i_item_sk AS i FROM item) a, (SELECT i_item_sk + 1 AS i FROM item) b WHERE a.i = b.i;
+ERROR 42S01: Table 'mv_bad$mv_d2' already exists
+DROP TABLE mv_bad$mv_d2;
+SELECT table_name FROM information_schema.tables WHERE table_schema = 'test' AND table_name NOT IN ('inventory', 'item', 'warehouse', 'date_dim') ORDER BY table_name;
+table_name
+#
+# The names of the columns: a name that the select list has twice, and a list
+# of columns
+#
+CREATE MATERIALIZED VIEW mv_names AS
+WITH q AS (SELECT i_item_sk, COUNT(*) AS n FROM inventory, item WHERE inv_item_sk = i_item_sk GROUP BY i_item_sk)
+SELECT q1.i_item_sk, q1.n, q2.i_item_sk, q2.n FROM q q1, q q2 WHERE q1.i_item_sk = q2.i_item_sk + 1 AND q1.i_item_sk < 5;
+Warnings:
+Note	1060	Column 3 of the materialized view is named 'i_item_sk_2': its name is the name of an earlier column
+Note	1060	Column 4 of the materialized view is named 'n_2': its name is the name of an earlier column
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the binary log is not enabled (--log-bin)
+SELECT * FROM mv_names ORDER BY i_item_sk;
+i_item_sk	n	i_item_sk_2	n_2
+2	123	1	124
+3	123	2	123
+4	123	3	123
+SHOW CREATE MATERIALIZED VIEW mv_names;
+Materialized View	Create Materialized View
+mv_names	CREATE MATERIALIZED VIEW `mv_names` (`i_item_sk`, `n`, `i_item_sk_2`, `n_2`) ENGINE=MyISAM REFRESH SYNCHRONOUS AS select `q1`.`i_item_sk` AS `i_item_sk`,`q1`.`n` AS `n`,`q2`.`i_item_sk` AS `i_item_sk_2`,`q2`.`n` AS `n_2` from (select `test`.`item`.`i_item_sk` AS `i_item_sk`,count(0) AS `n` from `test`.`inventory` join `test`.`item` where `test`.`inventory`.`inv_item_sk` = `test`.`item`.`i_item_sk` group by `test`.`item`.`i_item_sk`) `q1` join (select `test`.`item`.`i_item_sk` AS `i_item_sk`,count(0) AS `n` from `test`.`inventory` join `test`.`item` where `test`.`inventory`.`inv_item_sk` = `test`.`item`.`i_item_sk` group by `test`.`item`.`i_item_sk`) `q2` where `q1`.`i_item_sk` = `q2`.`i_item_sk` + 1 and `q1`.`i_item_sk` < 5
+SELECT table_name FROM information_schema.tables WHERE table_schema = 'test' AND table_name NOT IN ('inventory', 'item', 'warehouse', 'date_dim') ORDER BY table_name;
+table_name
+mv_names
+mv_names$mv_d1
+mv_names$mv_d1$mv_state
+DROP MATERIALIZED VIEW mv_names;
+CREATE MATERIALIZED VIEW mv_names (item, items, next_item, next_items) AS
+WITH q AS (SELECT i_item_sk, COUNT(*) AS n FROM inventory, item WHERE inv_item_sk = i_item_sk GROUP BY i_item_sk)
+SELECT q1.i_item_sk, q1.n, q2.i_item_sk, q2.n FROM q q1, q q2 WHERE q1.i_item_sk = q2.i_item_sk + 1 AND q1.i_item_sk < 5;
+Warnings:
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the binary log is not enabled (--log-bin)
+SELECT * FROM mv_names ORDER BY item;
+item	items	next_item	next_items
+2	123	1	124
+3	123	2	123
+4	123	3	123
+DROP MATERIALIZED VIEW mv_names;
+# not in a derived table
+CREATE MATERIALIZED VIEW mv_names AS
+SELECT d.a FROM (SELECT i_item_sk AS a, i_item_sk AS a FROM item) d;
+ERROR 42S21: Duplicate column name 'a'
+# a list of columns of a common table expression and of a derived table
+CREATE MATERIALIZED VIEW mv_names AS
+WITH q (k, c) AS (SELECT i_item_sk, COUNT(*) FROM inventory, item WHERE inv_item_sk = i_item_sk GROUP BY i_item_sk)
+SELECT q.k, q.c, d.x FROM q, (SELECT i_item_sk, i_item_id FROM item) d (y, x) WHERE d.y = q.k AND q.k < 4;
+Warnings:
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the binary log is not enabled (--log-bin)
+SELECT * FROM mv_names ORDER BY k;
+k	c	x
+1	124	item1
+2	123	item2
+3	123	item3
+SHOW CREATE MATERIALIZED VIEW mv_names;
+Materialized View	Create Materialized View
+mv_names	CREATE MATERIALIZED VIEW `mv_names` (`k`, `c`, `x`) ENGINE=MyISAM REFRESH SYNCHRONOUS AS select `q`.`k` AS `k`,`q`.`c` AS `c`,`d`.`x` AS `x` from (select `test`.`item`.`i_item_sk` AS `k`,count(0) AS `c` from `test`.`inventory` join `test`.`item` where `test`.`inventory`.`inv_item_sk` = `test`.`item`.`i_item_sk` group by `test`.`item`.`i_item_sk`) `q` join (select `test`.`item`.`i_item_sk` AS `y`,`test`.`item`.`i_item_id` AS `x` from `test`.`item`) `d` where `d`.`y` = `q`.`k` and `q`.`k` < 4
+DROP MATERIALIZED VIEW mv_names;
+CREATE MATERIALIZED VIEW mv_names AS WITH q (k) AS (SELECT i_item_sk, i_item_id FROM item) SELECT * FROM q;
+ERROR HY000: WITH column list and SELECT field list have different column counts
+#
+# What a query means does not depend on how it is written
+#
+CREATE TABLE l (id INT PRIMARY KEY, a INT, x INT);
+CREATE TABLE r (id INT PRIMARY KEY, b INT, y INT);
+INSERT INTO l VALUES (1, 1, 10), (2, 2, 20), (3, NULL, 30), (4, 4, 40);
+INSERT INTO r VALUES (1, 1, 100), (2, 3, 200), (3, 4, 300), (4, NULL, 400);
+CREATE MATERIALIZED VIEW mv_q ENGINE=InnoDB AS SELECT * FROM (SELECT * FROM l RIGHT JOIN r USING (id)) d;
+Warnings:
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the binary log is not enabled (--log-bin)
+# mv_q: 4 rows, 0 differ from the defining SELECT
+SELECT GROUP_CONCAT(table_name ORDER BY table_name) AS hidden_views FROM information_schema.tables WHERE table_schema = 'test' AND table_name LIKE 'mv\_q%\_d_';
+hidden_views
+mv_q$mv_d1
+INSERT INTO l VALUES (5, 3, 50);
+DELETE FROM r WHERE id = 1;
+REFRESH MATERIALIZED VIEW mv_q;
+# mv_q: 3 rows, 0 differ from the defining SELECT
+DELETE FROM l WHERE id = 5;
+INSERT INTO r VALUES (1, 1, 100);
+DROP MATERIALIZED VIEW mv_q;
+CREATE MATERIALIZED VIEW mv_q ENGINE=InnoDB AS SELECT * FROM (SELECT l.*, r.y FROM l RIGHT JOIN r ON l.a = r.b) d;
+Warnings:
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the binary log is not enabled (--log-bin)
+# mv_q: 4 rows, 0 differ from the defining SELECT
+SELECT GROUP_CONCAT(table_name ORDER BY table_name) AS hidden_views FROM information_schema.tables WHERE table_schema = 'test' AND table_name LIKE 'mv\_q%\_d_';
+hidden_views
+mv_q$mv_d1
+INSERT INTO l VALUES (5, 3, 50);
+DELETE FROM r WHERE id = 1;
+REFRESH MATERIALIZED VIEW mv_q;
+# mv_q: 3 rows, 0 differ from the defining SELECT
+DELETE FROM l WHERE id = 5;
+INSERT INTO r VALUES (1, 1, 100);
+DROP MATERIALIZED VIEW mv_q;
+CREATE MATERIALIZED VIEW mv_q ENGINE=InnoDB AS SELECT * FROM (SELECT * FROM l NATURAL LEFT JOIN r) d;
+Warnings:
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the binary log is not enabled (--log-bin)
+# mv_q: 4 rows, 0 differ from the defining SELECT
+SELECT GROUP_CONCAT(table_name ORDER BY table_name) AS hidden_views FROM information_schema.tables WHERE table_schema = 'test' AND table_name LIKE 'mv\_q%\_d_';
+hidden_views
+mv_q$mv_d1
+INSERT INTO l VALUES (5, 3, 50);
+DELETE FROM r WHERE id = 1;
+REFRESH MATERIALIZED VIEW mv_q;
+# mv_q: 5 rows, 0 differ from the defining SELECT
+DELETE FROM l WHERE id = 5;
+INSERT INTO r VALUES (1, 1, 100);
+DROP MATERIALIZED VIEW mv_q;
+CREATE MATERIALIZED VIEW mv_q ENGINE=InnoDB AS SELECT * FROM r RIGHT JOIN (SELECT a AS b, SUM(x) AS s FROM l GROUP BY 1) d USING (b);
+Warnings:
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the binary log is not enabled (--log-bin)
+# mv_q: 4 rows, 0 differ from the defining SELECT
+SELECT GROUP_CONCAT(table_name ORDER BY table_name) AS hidden_views FROM information_schema.tables WHERE table_schema = 'test' AND table_name LIKE 'mv\_q%\_d_';
+hidden_views
+mv_q$mv_d1
+INSERT INTO l VALUES (5, 3, 50);
+DELETE FROM r WHERE id = 1;
+REFRESH MATERIALIZED VIEW mv_q;
+# mv_q: 5 rows, 0 differ from the defining SELECT
+DELETE FROM l WHERE id = 5;
+INSERT INTO r VALUES (1, 1, 100);
+DROP MATERIALIZED VIEW mv_q;
+CREATE MATERIALIZED VIEW mv_q ENGINE=InnoDB AS SELECT c.a + 1 AS a1, c.`COUNT(*)` FROM (SELECT a, COUNT(*) FROM l GROUP BY a) c;
+Warnings:
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the binary log is not enabled (--log-bin)
+# mv_q: 4 rows, 0 differ from the defining SELECT
+SELECT GROUP_CONCAT(table_name ORDER BY table_name) AS hidden_views FROM information_schema.tables WHERE table_schema = 'test' AND table_name LIKE 'mv\_q%\_d_';
+hidden_views
+mv_q$mv_d1
+INSERT INTO l VALUES (5, 3, 50);
+DELETE FROM r WHERE id = 1;
+REFRESH MATERIALIZED VIEW mv_q;
+# mv_q: 5 rows, 0 differ from the defining SELECT
+DELETE FROM l WHERE id = 5;
+INSERT INTO r VALUES (1, 1, 100);
+DROP MATERIALIZED VIEW mv_q;
+CREATE MATERIALIZED VIEW mv_q ENGINE=InnoDB AS WITH l AS (SELECT a, x FROM l WHERE x > 10), m AS (SELECT * FROM l) SELECT l.a, m.x, r.y FROM l JOIN m ON l.x = m.x LEFT JOIN r ON r.b = m.a;
+Warnings:
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the binary log is not enabled (--log-bin)
+# mv_q: 3 rows, 0 differ from the defining SELECT
+SELECT GROUP_CONCAT(table_name ORDER BY table_name) AS hidden_views FROM information_schema.tables WHERE table_schema = 'test' AND table_name LIKE 'mv\_q%\_d_';
+hidden_views
+mv_q$mv_d1,mv_q$mv_d2
+INSERT INTO l VALUES (5, 3, 50);
+DELETE FROM r WHERE id = 1;
+REFRESH MATERIALIZED VIEW mv_q;
+# mv_q: 4 rows, 0 differ from the defining SELECT
+DELETE FROM l WHERE id = 5;
+INSERT INTO r VALUES (1, 1, 100);
+DROP MATERIALIZED VIEW mv_q;
+CREATE MATERIALIZED VIEW mv_q ENGINE=InnoDB AS SELECT d.* FROM (WITH q AS (SELECT b AS a, y FROM r) SELECT q.a, q.y, z.x FROM q JOIN (SELECT a, x FROM l) z ON z.a = q.a) d;
+Warnings:
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the binary log is not enabled (--log-bin)
+# mv_q: 2 rows, 0 differ from the defining SELECT
+SELECT GROUP_CONCAT(table_name ORDER BY table_name) AS hidden_views FROM information_schema.tables WHERE table_schema = 'test' AND table_name LIKE 'mv\_q%\_d_';
+hidden_views
+mv_q$mv_d1,mv_q$mv_d2,mv_q$mv_d3
+INSERT INTO l VALUES (5, 3, 50);
+DELETE FROM r WHERE id = 1;
+REFRESH MATERIALIZED VIEW mv_q;
+# mv_q: 2 rows, 0 differ from the defining SELECT
+DELETE FROM l WHERE id = 5;
+INSERT INTO r VALUES (1, 1, 100);
+DROP MATERIALIZED VIEW mv_q;
+CREATE MATERIALIZED VIEW mv_q ENGINE=InnoDB AS WITH unused AS (SELECT * FROM r), q AS (SELECT DISTINCT a FROM l) SELECT COUNT(*) AS n, MAX(a) AS m FROM q;
+Warnings:
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the binary log is not enabled (--log-bin)
+# mv_q: 1 rows, 0 differ from the defining SELECT
+SELECT GROUP_CONCAT(table_name ORDER BY table_name) AS hidden_views FROM information_schema.tables WHERE table_schema = 'test' AND table_name LIKE 'mv\_q%\_d_';
+hidden_views
+mv_q$mv_d1
+INSERT INTO l VALUES (5, 3, 50);
+DELETE FROM r WHERE id = 1;
+REFRESH MATERIALIZED VIEW mv_q;
+# mv_q: 1 rows, 0 differ from the defining SELECT
+DELETE FROM l WHERE id = 5;
+INSERT INTO r VALUES (1, 1, 100);
+DROP MATERIALIZED VIEW mv_q;
+CREATE MATERIALIZED VIEW mv_q ENGINE=InnoDB AS SELECT d.id, d.a FROM (l JOIN (SELECT id AS i, b FROM r) e ON l.id = e.i) JOIN (SELECT id, a FROM l) d ON d.id = e.b;
+Warnings:
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the binary log is not enabled (--log-bin)
+# mv_q: 3 rows, 0 differ from the defining SELECT
+SELECT GROUP_CONCAT(table_name ORDER BY table_name) AS hidden_views FROM information_schema.tables WHERE table_schema = 'test' AND table_name LIKE 'mv\_q%\_d_';
+hidden_views
+mv_q$mv_d1,mv_q$mv_d2
+INSERT INTO l VALUES (5, 3, 50);
+DELETE FROM r WHERE id = 1;
+REFRESH MATERIALIZED VIEW mv_q;
+# mv_q: 2 rows, 0 differ from the defining SELECT
+DELETE FROM l WHERE id = 5;
+INSERT INTO r VALUES (1, 1, 100);
+DROP MATERIALIZED VIEW mv_q;
+CREATE MATERIALIZED VIEW mv_q ENGINE=InnoDB AS SELECT a.id, b.id AS id2 FROM (SELECT id, a FROM l) a JOIN (SELECT id, a FROM l) b ON a.id < b.id;
+Warnings:
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the binary log is not enabled (--log-bin)
+# mv_q: 6 rows, 0 differ from the defining SELECT
+SELECT GROUP_CONCAT(table_name ORDER BY table_name) AS hidden_views FROM information_schema.tables WHERE table_schema = 'test' AND table_name LIKE 'mv\_q%\_d_';
+hidden_views
+mv_q$mv_d1
+INSERT INTO l VALUES (5, 3, 50);
+DELETE FROM r WHERE id = 1;
+REFRESH MATERIALIZED VIEW mv_q;
+# mv_q: 10 rows, 0 differ from the defining SELECT
+DELETE FROM l WHERE id = 5;
+INSERT INTO r VALUES (1, 1, 100);
+DROP MATERIALIZED VIEW mv_q;
+# numbers are not rounded before something is computed from them, and have
+# the decimals of the query
+CREATE MATERIALIZED VIEW mv_q ENGINE=InnoDB AS SELECT d.s, d.s * 1000000 AS m, x.n FROM (SELECT STDDEV(x) AS s FROM l) d, (SELECT s, COUNT(*) AS n FROM (SELECT STDDEV(x) AS s FROM l) i GROUP BY s) x WHERE x.s = d.s;
+Warnings:
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the binary log is not enabled (--log-bin)
+SELECT * FROM mv_q;
+s	m	n
+11.1803	11180339.8875	1
+SELECT d.s, d.s * 1000000 AS m FROM (SELECT STDDEV(x) AS s FROM l) d;
+s	m
+11.1803	11180339.8875
+DROP MATERIALIZED VIEW mv_q;
+# the SQL mode of the user
+SET sql_mode= 'ANSI_QUOTES,PIPES_AS_CONCAT';
+CREATE MATERIALIZED VIEW mv_q ENGINE=InnoDB AS WITH "q""x" AS (SELECT "id" || 'a' AS "i d" FROM l) SELECT "i d" FROM "q""x";
+Warnings:
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the binary log is not enabled (--log-bin)
+SET sql_mode= DEFAULT;
+SELECT * FROM mv_q ORDER BY `i d`;
+i d
+1a
+2a
+3a
+4a
+SHOW CREATE MATERIALIZED VIEW mv_q;
+Materialized View	Create Materialized View
+mv_q	CREATE MATERIALIZED VIEW `mv_q` (`i d`) ENGINE=InnoDB REFRESH SYNCHRONOUS AS select `q"x`.`i d` AS `i d` from (select concat(`test`.`l`.`id`,'a') AS `i d` from `test`.`l`) `q"x`
+DROP MATERIALIZED VIEW mv_q;
+# a prepared statement that is executed twice
+PREPARE s FROM 'CREATE MATERIALIZED VIEW mv_q ENGINE=InnoDB AS WITH q AS (SELECT a, COUNT(*) AS n FROM l GROUP BY a) SELECT q1.a, q2.n FROM q q1 JOIN q q2 USING (a) JOIN (SELECT b AS a FROM r) r USING (a)';
+EXECUTE s;
+Warnings:
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the binary log is not enabled (--log-bin)
+SELECT * FROM mv_q ORDER BY a;
+a	n
+1	1
+4	1
+DROP MATERIALIZED VIEW mv_q;
+INSERT INTO l VALUES (5, 4, 50);
+EXECUTE s;
+Warnings:
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the binary log is not enabled (--log-bin)
+SELECT * FROM mv_q ORDER BY a;
+a	n
+1	1
+4	2
+DROP MATERIALIZED VIEW mv_q;
+DEALLOCATE PREPARE s;
+# other storage engines, and tables of another schema
+CREATE DATABASE other;
+CREATE TABLE other.t (id INT PRIMARY KEY, a INT) ENGINE=MyISAM;
+INSERT INTO other.t VALUES (1, 1), (2, 1), (3, 4);
+USE other;
+CREATE MATERIALIZED VIEW test.mv_q ENGINE=Aria AS WITH q AS (SELECT a, COUNT(*) AS n FROM t GROUP BY a) SELECT q.a, q.n, l.id FROM q JOIN test.l ON l.a = q.a;
+Warnings:
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the binary log is not enabled (--log-bin)
+SELECT * FROM test.mv_q ORDER BY id;
+a	n	id
+1	2	1
+4	1	4
+4	1	5
+SELECT table_name, engine FROM information_schema.tables WHERE table_schema = 'test' AND table_name LIKE 'mv\_q%' ORDER BY 1;
+table_name	engine
+mv_q	Aria
+mv_q$mv_d1	Aria
+mv_q$mv_d1$mv_state	Aria
+INSERT INTO t VALUES (4, 2);
+REFRESH MATERIALIZED VIEW test.mv_q;
+SELECT * FROM test.mv_q ORDER BY id;
+a	n	id
+1	2	1
+2	1	2
+4	1	4
+4	1	5
+DELETE FROM t WHERE id = 4;
+DROP MATERIALIZED VIEW test.mv_q;
+CREATE MATERIALIZED VIEW test.mv_q ENGINE=MyISAM AS WITH q AS (SELECT a, COUNT(*) AS n FROM t GROUP BY a) SELECT q.a, q.n, l.id FROM q JOIN test.l ON l.a = q.a;
+Warnings:
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the binary log is not enabled (--log-bin)
+SELECT * FROM test.mv_q ORDER BY id;
+a	n	id
+1	2	1
+4	1	4
+4	1	5
+SELECT table_name, engine FROM information_schema.tables WHERE table_schema = 'test' AND table_name LIKE 'mv\_q%' ORDER BY 1;
+table_name	engine
+mv_q	MyISAM
+mv_q$mv_d1	MyISAM
+mv_q$mv_d1$mv_state	MyISAM
+INSERT INTO t VALUES (4, 2);
+REFRESH MATERIALIZED VIEW test.mv_q;
+SELECT * FROM test.mv_q ORDER BY id;
+a	n	id
+1	2	1
+2	1	2
+4	1	4
+4	1	5
+DELETE FROM t WHERE id = 4;
+DROP MATERIALIZED VIEW test.mv_q;
+USE test;
+DROP DATABASE other;
+#
+# The user has to be allowed to read the tables of the common table
+# expressions and derived tables
+#
+CREATE USER mv_user@localhost;
+GRANT CREATE, DROP, ALTER ON test.* TO mv_user@localhost;
+GRANT SELECT ON test.item TO mv_user@localhost;
+connect  limited, localhost, mv_user,,test;
+CREATE MATERIALIZED VIEW mv_user1 AS
+WITH q AS (SELECT inv_item_sk, SUM(inv_quantity_on_hand) AS s FROM inventory GROUP BY inv_item_sk)
+SELECT item.i_item_sk, q.s FROM item JOIN q ON q.inv_item_sk = item.i_item_sk;
+ERROR 42000: SELECT command denied to user 'mv_user'@'localhost' for table `test`.`inventory`
+CREATE MATERIALIZED VIEW mv_user1 AS
+SELECT d.w_warehouse_sk FROM (SELECT w_warehouse_sk FROM warehouse) d;
+ERROR 42000: SELECT command denied to user 'mv_user'@'localhost' for table `test`.`warehouse`
+CREATE MATERIALIZED VIEW mv_user1 AS
+SELECT d.i_item_sk, d.n FROM (SELECT i_item_sk, COUNT(*) AS n FROM item GROUP BY i_item_sk) d WHERE d.i_item_sk < 5;
+Warnings:
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the binary log is not enabled (--log-bin)
+connection default;
+SELECT * FROM mv_user1 ORDER BY i_item_sk;
+i_item_sk	n
+1	1
+2	1
+3	1
+4	1
+connection limited;
+DROP MATERIALIZED VIEW mv_user1;
+connection default;
+disconnect limited;
+DROP USER mv_user@localhost;
+SELECT table_name FROM information_schema.tables WHERE table_schema = 'test' AND table_name NOT IN ('inventory', 'item', 'warehouse', 'date_dim') ORDER BY table_name;
+table_name
+l
+r
+#
+# DROP DATABASE, and a hidden view without its view
+#
+CREATE DATABASE d1;
+CREATE MATERIALIZED VIEW d1.v AS SELECT * FROM (SELECT a, COUNT(*) AS n FROM l GROUP BY a) d;
+Warnings:
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the binary log is not enabled (--log-bin)
+DROP DATABASE d1;
+CREATE MATERIALIZED VIEW v ENGINE=MyISAM AS SELECT * FROM (SELECT a, COUNT(*) AS n FROM l GROUP BY a) d;
+Warnings:
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: the binary log is not enabled (--log-bin)
+FLUSH TABLES;
+DROP MATERIALIZED VIEW v$mv_d1;
+DROP TABLE l, r;
+SELECT table_name FROM information_schema.tables WHERE table_schema = 'test' AND table_name NOT IN ('inventory', 'item', 'warehouse', 'date_dim') ORDER BY table_name;
+table_name
+DROP TABLE inventory, item, warehouse, date_dim;

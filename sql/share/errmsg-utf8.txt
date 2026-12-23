@@ -12471,3 +12471,5 @@ ER_MVIEW_BINLOG_IN_ENGINE
         eng "REFRESH SYNCHRONOUS needs a binary log in files, but --binlog-storage-engine is set; use REFRESH MANUAL"
 ER_MVIEW_QUERY_REWRITTEN
         eng "The query is answered from materialized views: %s"
+ER_MVIEW_IS_INTERNAL
+        eng "'%-.192s.%-.192s' is the table of a common table expression or a derived table of materialized view '%-.192s': it is refreshed, altered and dropped with that view"

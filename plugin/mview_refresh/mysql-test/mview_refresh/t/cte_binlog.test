@@ -1,0 +1,37 @@
+--source include/have_innodb.inc
+--source include/have_binlog_format_row.inc
+call mtr.add_suppression("MVIEW_REFRESH");
+--echo #
+--echo # mariadb-binlog and materialized views with common table expressions and
+--echo # derived tables: the statements make the hidden views again
+--echo #
+RESET MASTER;
+CREATE DATABASE d1;
+USE d1;
+CREATE TABLE t (id INT PRIMARY KEY, g INT, v INT) ENGINE=InnoDB;
+INSERT INTO t VALUES (1,1,1),(2,1,2),(3,2,3);
+--let $mview_select= WITH q AS (SELECT g, COUNT(*) AS n, SUM(v) AS s FROM d1.t GROUP BY g) SELECT q.g, q.s, d.m FROM q JOIN (SELECT g, MAX(v) AS m FROM d1.t GROUP BY g) d ON d.g = q.g
+eval CREATE MATERIALIZED VIEW v ENGINE=InnoDB AS $mview_select;
+INSERT INTO t VALUES (4,2,4), (5,3,5);
+UPDATE t SET v= 10 WHERE id = 1;
+USE test;
+--let $mview= d1.v
+--source ../include/check.inc
+FLUSH BINARY LOGS;
+--let $log= `SELECT CONCAT(@@datadir, 'master-bin.000001')`
+--let $out= $MYSQLTEST_VARDIR/tmp/mview_cte_replay
+--echo # the daemon maintains the replayed view
+--exec $MYSQL_BINLOG $log > $out.sql
+DROP DATABASE d1;
+--exec $MYSQL < $out.sql
+--source ../include/check.inc
+DELETE FROM d1.t WHERE id = 1;
+--source ../include/check.inc
+--echo # without the binary log
+--exec $MYSQL_BINLOG --disable-log-bin $log > $out.sql
+DROP DATABASE d1;
+--exec $MYSQL < $out.sql
+--source ../include/check.inc
+SELECT table_name FROM information_schema.tables WHERE table_schema = 'd1' ORDER BY table_name;
+DROP DATABASE d1;
+--remove_file $out.sql

@@ -115,11 +115,13 @@ DROP MATERIALIZED VIEW [IF EXISTS] view_name [, ...];
 These rules apply to both refresh modes.
 
 **Supported:** base tables, inner and outer joins, `WHERE`, `GROUP BY`,
-`SELECT DISTINCT`, and all built-in aggregate functions.
+`SELECT DISTINCT`, all built-in aggregate functions, common table expressions
+and derived tables.
 
 **Not supported:**
 
-* common table expressions, derived tables, subqueries and set operations;
+* recursive common table expressions, `LATERAL`, set operations, and subqueries
+  other than derived tables;
 * `HAVING`, `ORDER BY`, `LIMIT`, `WITH ROLLUP` and window functions;
 * `SELECT DISTINCT` together with `GROUP BY` or aggregate functions;
 * expressions that are not deterministic or that depend on the session (such as
@@ -129,6 +131,30 @@ These rules apply to both refresh modes.
 * views, other materialized views, temporary tables, sequences, system tables
   and system-versioned tables as base tables;
 * index hints, partition selection and locking clauses.
+
+If the select list has a name twice, the later column gets a number (`id`,
+`id_2`), with a note.
+
+### Common table expressions and derived tables
+
+```sql
+CREATE MATERIALIZED VIEW good_regions AS
+  WITH totals AS (SELECT region, SUM(amount) AS total FROM sales GROUP BY region)
+  SELECT COUNT(*) AS regions, SUM(total) AS total FROM totals WHERE total > 20;
+```
+
+* Each common table expression that is used, and each derived table, is stored as
+  a hidden materialized view named `<view_name>$mv_d<N>`, which takes space of its
+  own. The rules above apply to its query too. Two with the same query share one
+  hidden view.
+* `REFRESH`, `ALTER` and `DROP` of the view include its hidden views, which cannot
+  be refreshed, altered or dropped alone.
+* In a `SYNCHRONOUS` view, the changes go through the hidden views in one
+  transaction, so InnoDB readers never see the parts at different states.
+* The view has the values that the query has when its derived tables are
+  materialized (`optimizer_switch='derived_merge=off'`). With merging, the last
+  decimal digit can differ if a decimal division in a derived table is used in
+  another calculation or comparison.
 
 ### Fast refresh views (`REFRESH SYNCHRONOUS`)
 
@@ -224,6 +250,10 @@ Views* (SIGMOD 2001).
   has: the other tables are joined to it;
 * common table expressions, uncorrelated subqueries and derived tables, each on
   its own;
+* a statement that is the query of a view with common table expressions or derived
+  tables. Its text has to be the same, except for white space, comments and the
+  letter case of reserved words, and so do the default schema, the `sql_mode` and
+  the character sets of the session. `SELECT *` is not recognized;
 * prepared statements. Each execution checks again that the views may be used.
 
 **When a view is used:**

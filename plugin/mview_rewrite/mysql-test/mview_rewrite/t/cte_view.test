@@ -1,0 +1,140 @@
+--source include/have_innodb.inc
+--source include/no_protocol.inc
+SET default_storage_engine=InnoDB;
+--echo #
+--echo # MVIEW_REWRITE and views with common table expressions and derived tables:
+--echo # a statement that is the query of such a view reads the view. The query of
+--echo # a common table expression or a derived table of another statement reads
+--echo # the hidden view of the same query. Every statement is run with and without
+--echo # the plugin and must give the same rows.
+--echo #
+--let $q_check = ../include/check.inc
+
+CREATE TABLE sales (id INT PRIMARY KEY, item INT NOT NULL, store INT NOT NULL, qty INT NOT NULL, price DECIMAL(10,2) NOT NULL);
+INSERT INTO sales
+  WITH RECURSIVE s (k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM s WHERE k < 300)
+  SELECT k, k % 17, k % 5, 1 + k % 7, (k * 13 % 90) + 0.50 FROM s;
+SET SESSION mview_rewrite_use_manual_views = ON;
+
+--let $view_query = WITH q AS (SELECT item, SUM(qty) AS total, COUNT(*) AS n FROM sales GROUP BY item) SELECT q1.item, q1.total, q2.item, q2.n FROM q q1, q q2 WHERE q1.item = q2.item + 1 AND q1.total > 60
+eval CREATE MATERIALIZED VIEW mv_pairs REFRESH MANUAL AS $view_query;
+SHOW COLUMNS FROM mv_pairs;
+
+--echo #
+--echo # The statement is the query of the view: its columns have the names of the
+--echo # statement
+--echo #
+--let $mvr_query = $view_query
+--source $q_check
+--echo # white space, comments and the letter case of reserved words do not matter
+--let $mvr_query = with q as (select item,   sum(qty) as total, COUNT(*) AS n /* rows */ from sales group by item)   SELECT q1.item, q1.total, q2.item, q2.n FROM q q1, q q2   WHERE q1.item = q2.item + 1 AND q1.total > 60
+--source $q_check
+--echo # EXPLAIN shows the view
+--replace_column 9 #
+eval EXPLAIN $view_query;
+--replace_column 9 # 10 #
+eval EXPLAIN EXTENDED $view_query;
+--echo # another constant; other names
+--let $mvr_query = WITH q AS (SELECT item, SUM(qty) AS total, COUNT(*) AS n FROM sales GROUP BY item) SELECT q1.item, q1.total, q2.item, q2.n FROM q q1, q q2 WHERE q1.item = q2.item + 1 AND q1.total > 61
+--source $q_check
+--let $mvr_query = WITH q AS (SELECT item, SUM(qty) AS total, COUNT(*) AS n FROM sales GROUP BY item) SELECT q1.item, q1.total, q2.item, q2.n AS N FROM q q1, q q2 WHERE q1.item = q2.item + 1 AND q1.total > 60
+--source $q_check
+
+--echo #
+--echo # The hidden view in other statements
+--echo #
+--let $mvr_query = WITH q AS (SELECT item, SUM(qty) AS total, COUNT(*) AS n FROM sales GROUP BY item) SELECT item, total FROM q WHERE n > 17 ORDER BY item
+--source $q_check
+--let $mvr_query = SELECT d.item, d.total / d.n AS average FROM (SELECT item, SUM(qty) AS total, COUNT(*) AS n FROM sales GROUP BY item) d WHERE d.item < 6 ORDER BY 1
+--source $q_check
+--let $mvr_query = SELECT item, COUNT(*) AS n FROM sales WHERE item IN (1, 2, 3) GROUP BY item ORDER BY item
+--source $q_check
+
+--echo #
+--echo # The same text, but not the same query
+--echo #
+SET SESSION mview_rewrite_trace = ON;
+--echo # another default schema
+CREATE DATABASE other_db;
+CREATE TABLE other_db.sales LIKE sales;
+INSERT INTO other_db.sales SELECT * FROM sales WHERE id < 200;
+USE other_db;
+--disable_result_log
+eval $view_query;
+--enable_result_log
+SHOW WARNINGS;
+USE test;
+DROP DATABASE other_db;
+--echo # another sql_mode
+SET sql_mode= 'STRICT_ALL_TABLES';
+--disable_result_log
+eval $view_query;
+--enable_result_log
+SHOW WARNINGS;
+SET sql_mode= DEFAULT;
+--echo # a temporary table with the name of the base table
+CREATE TEMPORARY TABLE sales (item INT, qty INT);
+INSERT INTO sales VALUES (1, 100), (2, 200);
+--sorted_result
+eval $view_query;
+SHOW WARNINGS;
+DROP TEMPORARY TABLE sales;
+--echo # no privilege on the view; on the base table
+CREATE USER mvr_user@localhost;
+GRANT SELECT ON test.sales TO mvr_user@localhost;
+connect (limited, localhost, mvr_user,, test);
+SET SESSION mview_rewrite_trace = ON, mview_rewrite_use_manual_views = ON;
+--disable_result_log
+eval $view_query;
+--enable_result_log
+SHOW WARNINGS;
+connection default;
+GRANT SELECT ON test.mv_pairs TO mvr_user@localhost;
+connection limited;
+--disable_result_log
+eval $view_query;
+--enable_result_log
+SHOW WARNINGS;
+connection default;
+REVOKE SELECT ON test.sales FROM mvr_user@localhost;
+connection limited;
+--error ER_TABLEACCESS_DENIED_ERROR
+eval $view_query;
+connection default;
+disconnect limited;
+DROP USER mvr_user@localhost;
+--echo # REFRESH MANUAL views are not used without mview_rewrite_use_manual_views
+SET SESSION mview_rewrite_use_manual_views = OFF;
+--disable_result_log
+eval $view_query;
+--enable_result_log
+SHOW WARNINGS;
+SET SESSION mview_rewrite_use_manual_views = ON, mview_rewrite_trace = OFF;
+DROP MATERIALIZED VIEW mv_pairs;
+
+--echo #
+--echo # A list of columns; names of columns that are not names; SELECT *
+--echo #
+--let $view_query = SELECT d.item + 1, d.s, `d`.`s` * 2 AS `a ``b` FROM (SELECT item, SUM(price) AS s FROM sales GROUP BY item) d WHERE d.s > 5
+eval CREATE MATERIALIZED VIEW v (a, b, c) REFRESH MANUAL AS $view_query;
+--let $mvr_query = $view_query
+--source $q_check
+DROP MATERIALIZED VIEW v;
+--let $view_query = SELECT * FROM (SELECT item, SUM(price) AS s FROM sales GROUP BY item) d WHERE d.s > 5
+eval CREATE MATERIALIZED VIEW v REFRESH MANUAL AS $view_query;
+--let $mvr_query = $view_query
+--source $q_check
+DROP MATERIALIZED VIEW v;
+
+--echo #
+--echo # Text in quotes is compared as it is
+--echo #
+--let $mvr_query = SELECT d.x FROM (SELECT CONCAT(item, ' AND  -- #') AS x FROM sales WHERE id < 4) d
+eval CREATE MATERIALIZED VIEW v REFRESH MANUAL AS $mvr_query;
+--source $q_check
+--let $mvr_query = SELECT d.x FROM (SELECT CONCAT(item, ' and  -- #') AS x FROM sales WHERE id < 4) d
+--source $q_check
+--let $mvr_query = SELECT d.x FROM (SELECT CONCAT(item, ' AND -- #') AS x FROM sales WHERE id < 4) d
+--source $q_check
+DROP MATERIALIZED VIEW v;
+DROP TABLE sales;

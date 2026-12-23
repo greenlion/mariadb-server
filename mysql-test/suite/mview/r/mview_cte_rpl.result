@@ -1,0 +1,58 @@
+#
+# Materialized views with common table expressions and derived tables on a
+# replica: it builds them and their hidden views from its own tables
+#
+include/master-slave.inc
+[connection master]
+CREATE TABLE t1 (id INT PRIMARY KEY, g INT, v INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30);
+CREATE MATERIALIZED VIEW mv ENGINE=InnoDB REFRESH MANUAL AS
+WITH q AS (SELECT g, SUM(v) AS s FROM t1 GROUP BY g)
+SELECT t1.id, q.s, d.n FROM t1 JOIN q ON q.g = t1.g, (SELECT COUNT(*) AS n FROM q) d;
+connection slave;
+SELECT * FROM mv ORDER BY id;
+id	s	n
+1	30	2
+2	30	2
+3	30	2
+SHOW TABLES;
+Tables_in_test
+mv
+mv$mv_d1
+mv$mv_d1$mv_state
+mv$mv_d2
+mv$mv_d2$mv_state
+t1
+connection master;
+INSERT INTO t1 VALUES (4, 3, 40);
+REFRESH MATERIALIZED VIEW mv;
+SELECT * FROM mv ORDER BY id;
+id	s	n
+1	30	3
+2	30	3
+3	30	3
+4	40	3
+connection slave;
+SELECT * FROM mv ORDER BY id;
+id	s	n
+1	30	3
+2	30	3
+3	30	3
+4	40	3
+connection master;
+ALTER MATERIALIZED VIEW mv REFRESH SYNCHRONOUS;
+Warnings:
+Warning	4292	REFRESH SYNCHRONOUS is recorded, but this server does not maintain materialized views now: REASON
+connection slave;
+SHOW CREATE MATERIALIZED VIEW mv;
+Materialized View	Create Materialized View
+mv	CREATE MATERIALIZED VIEW `mv` (`id`, `s`, `n`) ENGINE=InnoDB REFRESH SYNCHRONOUS AS select `test`.`t1`.`id` AS `id`,`q`.`s` AS `s`,`d`.`n` AS `n` from (`test`.`t1` join (select `test`.`t1`.`g` AS `g`,sum(`test`.`t1`.`v`) AS `s` from `test`.`t1` group by `test`.`t1`.`g`) `q` on(`q`.`g` = `test`.`t1`.`g`)) join (select count(0) AS `n` from (select `test`.`t1`.`g` AS `g`,sum(`test`.`t1`.`v`) AS `s` from `test`.`t1` group by `test`.`t1`.`g`) `q`) `d`
+same_position
+1
+connection master;
+DROP MATERIALIZED VIEW mv;
+DROP TABLE t1;
+connection slave;
+SHOW TABLES;
+Tables_in_test
+include/rpl_end.inc

@@ -1,0 +1,9 @@
+--echo #
+--echo # SYNCHRONOUS materialized views with common table expressions and derived
+--echo # tables of many shapes: Aria views of Aria tables
+--echo #
+--source include/have_innodb.inc
+--source include/have_sequence.inc
+--let $view_engine= Aria
+--let $base_engine= Aria
+--source ../include/cte_shapes.inc
