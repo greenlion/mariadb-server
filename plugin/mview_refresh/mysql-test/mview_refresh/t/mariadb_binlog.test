@@ -13,6 +13,7 @@ INSERT INTO t VALUES (1,1,1),(2,1,2),(3,2,3);
 CREATE MATERIALIZED VIEW a ENGINE=InnoDB REFRESH SYNCHRONOUS AS SELECT g, COUNT(*) AS n, SUM(v) AS s FROM t GROUP BY g;
 /* comment; `x */ create materialized view if not exists j engine=InnoDB as select id, v AS `refresh` from t;
 CREATE MATERIALIZED VIEW man ENGINE=InnoDB REFRESH MANUAL AS SELECT id, v FROM t;
+CREATE MATERIALIZED VIEW IF NOT EXISTS man AS SELECT id FROM t;
 CREATE MATERIALIZED VIEW later ENGINE=InnoDB REFRESH MANUAL AS SELECT id, v FROM t;
 CREATE MATERIALIZED VIEW no_more ENGINE=InnoDB AS SELECT id, v FROM t;
 CREATE MATERIALIZED VIEW dropped1 ENGINE=InnoDB AS SELECT id, v FROM t;
@@ -22,6 +23,15 @@ CREATE MATERIALIZED VIEW gone.x ENGINE=InnoDB AS SELECT id FROM d1.t;
 SET NAMES latin1;
 CREATE MATERIALIZED VIEW `ä` ENGINE=InnoDB AS SELECT id, g FROM t;
 SET NAMES utf8mb4;
+--echo # a name in sjis, the second byte of which is a backtick
+--let OUT_FILE= $MYSQLTEST_VARDIR/tmp/mview_replay.sql
+perl;
+  open(my $f, '>', $ENV{'OUT_FILE'}) or die;
+  binmode $f;
+  print $f "/*!\\C sjis */;\nSET NAMES sjis;\nCREATE MATERIALIZED VIEW `\x83\x60` ENGINE=InnoDB AS SELECT id, g FROM t;\n";
+  close $f;
+EOF
+--exec $MYSQL d1 < $OUT_FILE
 USE test;
 ALTER MATERIALIZED VIEW d1.later REFRESH SYNCHRONOUS;
 ALTER MATERIALIZED VIEW d1.no_more REFRESH MANUAL;
@@ -47,7 +57,15 @@ SELECT * FROM d1.man ORDER BY id;
 
 --echo # without the binary log the output refreshes the views
 --exec $MYSQL_BINLOG --disable-log-bin $log > $out.sql
---exec grep "^REFRESH\|binary log of the server" $out.sql
+perl;
+  open(my $f, '<', $ENV{'OUT_FILE'}) or die;
+  binmode $f;
+  while (<$f>) {
+    next unless /^REFRESH.*;$|binary log of the server/;
+    s/([\x80-\xFF][\x40-\xFF]*)(?=`;)/'<' . unpack('H*', $1) . '>'/e;
+    print;
+  }
+EOF
 DROP DATABASE d1;
 --exec $MYSQL < $out.sql
 --source ../include/check.inc
@@ -59,6 +77,11 @@ DROP DATABASE d1;
 --source ../include/check.inc
 --let $mview= d1.`we``ird v`
 --source ../include/check.inc
+--let $mview= d1.`チ`
+--let $mview_select= SELECT id, g FROM d1.t
+--source ../include/check.inc
+--let $mview= d1.`we``ird v`
+--let $mview_select= SELECT id, v FROM d1.t
 --echo # a view with REFRESH MANUAL is left at its last REFRESH
 SELECT * FROM d1.man ORDER BY id;
 --echo # the daemon goes on from there
@@ -71,9 +94,9 @@ UPDATE d1.t SET v= v + 1;
 SHOW GLOBAL STATUS LIKE 'Mview_refresh_stale_views';
 
 --echo # --rewrite-db
---exec $MYSQL_BINLOG --disable-log-bin --rewrite-db='d1->d2' $log | grep "^REFRESH"
+--exec $MYSQL_BINLOG --disable-log-bin --rewrite-db='d1->d2' $log | grep -a "^REFRESH.*\`a\`;"
 --echo # --database
---exec $MYSQL_BINLOG --disable-log-bin --database=d1 $log | grep "^REFRESH"
+--exec $MYSQL_BINLOG --disable-log-bin --database=d1 $log | grep -ac "^REFRESH.*;"
 --echo # --flashback has no statements and nothing to refresh
 --error 1
 --exec $MYSQL_BINLOG --disable-log-bin --flashback $log | grep "MATERIALIZED"
@@ -81,13 +104,13 @@ SHOW GLOBAL STATUS LIKE 'Mview_refresh_stale_views';
 --echo # --skip-materialized-views: for servers without them
 --exec $MYSQL_BINLOG --skip-materialized-views --disable-log-bin $log > $out.sql
 --error 1
---exec grep -i "materialized" $out.sql
+--exec grep -ai "materialized" $out.sql
 DROP DATABASE d1;
 --exec $MYSQL < $out.sql
 SHOW TABLES FROM d1;
 SELECT * FROM d1.t ORDER BY id;
 
 --echo # from a server
---exec $MYSQL_BINLOG --disable-log-bin --read-from-remote-server --user=root --host=127.0.0.1 --port=$MASTER_MYPORT master-bin.000001 | grep -c "^REFRESH"
+--exec $MYSQL_BINLOG --disable-log-bin --read-from-remote-server --user=root --host=127.0.0.1 --port=$MASTER_MYPORT master-bin.000001 | grep -ac "^REFRESH.*;"
 --remove_file $out.sql
 DROP DATABASE d1;

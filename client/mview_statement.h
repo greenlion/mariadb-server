@@ -36,6 +36,8 @@ public:
   Kind kind= NONE;
   /** For CREATE and ALTER: is the view REFRESH SYNCHRONOUS afterwards */
   bool synchronous= true;
+  /** CREATE: a view that exists stays as it is */
+  bool if_not_exists= false;
   std::vector<Name> names;
 
   Mview_statement(const char *query, size_t length, CHARSET_INFO *cs)
@@ -243,6 +245,7 @@ private:
       return;
     if (is("IF"))
     {
+      if_not_exists= true;
       next();
       next();
       next();

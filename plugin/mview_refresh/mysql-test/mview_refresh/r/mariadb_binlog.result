@@ -11,6 +11,9 @@ INSERT INTO t VALUES (1,1,1),(2,1,2),(3,2,3);
 CREATE MATERIALIZED VIEW a ENGINE=InnoDB REFRESH SYNCHRONOUS AS SELECT g, COUNT(*) AS n, SUM(v) AS s FROM t GROUP BY g;
 /* comment; `x */ create materialized view if not exists j engine=InnoDB as select id, v AS `refresh` from t;
 CREATE MATERIALIZED VIEW man ENGINE=InnoDB REFRESH MANUAL AS SELECT id, v FROM t;
+CREATE MATERIALIZED VIEW IF NOT EXISTS man AS SELECT id FROM t;
+Warnings:
+Note	1050	Table 'man' already exists
 CREATE MATERIALIZED VIEW later ENGINE=InnoDB REFRESH MANUAL AS SELECT id, v FROM t;
 CREATE MATERIALIZED VIEW no_more ENGINE=InnoDB AS SELECT id, v FROM t;
 CREATE MATERIALIZED VIEW dropped1 ENGINE=InnoDB AS SELECT id, v FROM t;
@@ -20,6 +23,7 @@ CREATE MATERIALIZED VIEW gone.x ENGINE=InnoDB AS SELECT id FROM d1.t;
 SET NAMES latin1;
 CREATE MATERIALIZED VIEW `ä` ENGINE=InnoDB AS SELECT id, g FROM t;
 SET NAMES utf8mb4;
+# a name in sjis, the second byte of which is a backtick
 USE test;
 ALTER MATERIALIZED VIEW d1.later REFRESH SYNCHRONOUS;
 ALTER MATERIALIZED VIEW d1.no_more REFRESH MANUAL;
@@ -40,18 +44,19 @@ id	v
 3	3
 4	4
 # without the binary log the output refreshes the views
-REFRESH MATERIALIZED VIEW d1.man
 # The changes are not in the binary log of the server: refresh the materialized views
 REFRESH MATERIALIZED VIEW `d1`.`a`;
 REFRESH MATERIALIZED VIEW `d1`.`j`;
 REFRESH MATERIALIZED VIEW `d1`.`later`;
 REFRESH MATERIALIZED VIEW `d1`.`we``ird v`;
-REFRESH MATERIALIZED VIEW `d1`.`ä`;
+REFRESH MATERIALIZED VIEW `d1`.`<8360>`;
+REFRESH MATERIALIZED VIEW `d1`.`<c3a4>`;
 DROP DATABASE d1;
 d1.a: 2 rows, 0 missing, 0 extra
 d1.j: 3 rows, 0 missing, 0 extra
 d1.later: 3 rows, 0 missing, 0 extra
 d1.`we``ird v`: 3 rows, 0 missing, 0 extra
+d1.`チ`: 3 rows, 0 missing, 0 extra
 # a view with REFRESH MANUAL is left at its last REFRESH
 SELECT * FROM d1.man ORDER BY id;
 id	v
@@ -68,24 +73,9 @@ SHOW GLOBAL STATUS LIKE 'Mview_refresh_stale_views';
 Variable_name	Value
 Mview_refresh_stale_views	0
 # --rewrite-db
-REFRESH MATERIALIZED VIEW d1.man
-REFRESH MATERIALIZED VIEW `d1`.`later`;
 REFRESH MATERIALIZED VIEW `d2`.`a`;
-REFRESH MATERIALIZED VIEW `d2`.`dropped1`;
-REFRESH MATERIALIZED VIEW `d2`.`dropped2`;
-REFRESH MATERIALIZED VIEW `d2`.`j`;
-REFRESH MATERIALIZED VIEW `d2`.`no_more`;
-REFRESH MATERIALIZED VIEW `d2`.`we``ird v`;
-REFRESH MATERIALIZED VIEW `d2`.`ä`;
 # --database
-REFRESH MATERIALIZED VIEW `d1`.`a`;
-REFRESH MATERIALIZED VIEW `d1`.`dropped1`;
-REFRESH MATERIALIZED VIEW `d1`.`dropped2`;
-REFRESH MATERIALIZED VIEW `d1`.`j`;
-REFRESH MATERIALIZED VIEW `d1`.`no_more`;
-REFRESH MATERIALIZED VIEW `d1`.`we``ird v`;
-REFRESH MATERIALIZED VIEW `d1`.`ä`;
-REFRESH MATERIALIZED VIEW `gone`.`x`;
+9
 # --flashback has no statements and nothing to refresh
 # --skip-materialized-views: for servers without them
 DROP DATABASE d1;

@@ -113,11 +113,15 @@ static const char *load_groups[]=
   0 };
 
 static my_bool opt_materialized_views= TRUE;
-/**
-  The REFRESH SYNCHRONOUS views that the printed statements leave behind,
-  and the character set of their names
-*/
-static std::map<Mview_statement::Name, uint> synchronous_views;
+/** What the printed statements leave behind of a materialized view */
+struct Printed_mview
+{
+  /** REFRESH SYNCHRONOUS: the server maintains it from its binary log */
+  bool synchronous;
+  /** The character set of the name, 0: not known */
+  uint charset;
+};
+static std::map<Mview_statement::Name, Printed_mview> printed_mviews;
 
 void error(const char *format, ...) ATTRIBUTE_FORMAT(printf, 1, 2);
 static void warning(const char *format, ...) ATTRIBUTE_FORMAT(printf, 1, 2);
@@ -988,10 +992,10 @@ static bool process_mview_statement(const Query_log_event *ev)
   {
     if (stmt.kind == Mview_statement::DROP_DATABASE)
     {
-      for (auto it= synchronous_views.begin(); it != synchronous_views.end(); )
+      for (auto it= printed_mviews.begin(); it != printed_mviews.end(); )
       {
         if (it->first.first == name.second)
-          it= synchronous_views.erase(it);
+          it= printed_mviews.erase(it);
         else
           ++it;
       }
@@ -999,18 +1003,20 @@ static bool process_mview_statement(const Query_log_event *ev)
     }
     if (name.first.empty())
       name.first= db;
+    const Printed_mview view= {stmt.synchronous,
+                               ev->charset_inited ? uint2korr(ev->charset) : 0U};
     switch (stmt.kind) {
     case Mview_statement::CREATE:
+      if (stmt.if_not_exists)
+        printed_mviews.insert({name, view});    // unless it is there
+      else
+        printed_mviews[name]= view;
+      break;
     case Mview_statement::ALTER:
-      if (stmt.synchronous)
-      {
-        synchronous_views[name]= ev->charset_inited ? uint2korr(ev->charset) :
-                                                      0;
-        break;
-      }
-      /* fall through */
+      printed_mviews[name]= view;
+      break;
     case Mview_statement::DROP:
-      synchronous_views.erase(name);
+      printed_mviews.erase(name);
       break;
     default:
       break;
@@ -1027,23 +1033,40 @@ static bool process_mview_statement(const Query_log_event *ev)
 
 static void print_mview_refreshes()
 {
-  if (synchronous_views.empty())
-    return;
-  fprintf(result_file, "# The changes are not in the binary log of the server: "
-          "refresh the materialized views\n");
-  for (const auto &view : synchronous_views)
+  bool first= true;
+  for (const auto &view : printed_mviews)
   {
+    if (!view.second.synchronous)
+      continue;
+    if (first)
+      fprintf(result_file, "# The changes are not in the binary log of the "
+              "server: refresh the materialized views\n");
+    first= false;
+    CHARSET_INFO *cs= view.second.charset ?
+                      get_charset(view.second.charset, MYF(0)) : NULL;
+    if (!cs)
+      cs= &my_charset_utf8mb4_general_ci;
     std::string name;
     for (const std::string *part : {&view.first.first, &view.first.second})
     {
       name+= name.empty() ? "`" : ".`";
-      for (char c : *part)
-        name.append(c == '`' ? 2 : 1, c);
+      const char *pos= part->data(), *end= pos + part->size();
+      while (pos < end)
+      {
+        /* The second byte of a character can be a backtick (sjis, gbk) */
+        const uint length= my_ismbchar(cs, pos, end);
+        if (!length && *pos == '`')
+          name+= '`';
+        name.append(pos, length ? length : 1);
+        pos+= length ? length : 1;
+      }
       name+= "`";
     }
-    if (view.second)
-      fprintf(result_file, "SET @@session.character_set_client=%u;\n",
-              view.second);
+    /* As Query_log_event::print_query_header(): for the client, the server */
+    if (view.second.charset)
+      fprintf(result_file,
+              "/*!\\C %s */;\nSET @@session.character_set_client=%u;\n",
+              cs->cs_name.str, view.second.charset);
     fprintf(result_file, "REFRESH MATERIALIZED VIEW %s;\n", name.c_str());
   }
 }
