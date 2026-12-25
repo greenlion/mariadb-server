@@ -1,0 +1,38 @@
+--echo #
+--echo # The session that fills a materialized view has its user in the process
+--echo # list, and its user can KILL it
+--echo #
+--source include/have_innodb.inc
+--source include/have_sequence.inc
+--source include/not_embedded.inc
+--source include/count_sessions.inc
+CREATE TABLE a (id INT NOT NULL PRIMARY KEY, v INT NOT NULL) ENGINE=InnoDB;
+INSERT INTO a SELECT seq, seq FROM seq_1_to_5000;
+CREATE USER u@localhost;
+GRANT ALL ON test.* TO u@localhost;
+--connect (filler, localhost, u,,test)
+--let $id = `SELECT CONNECTION_ID()`
+--connect (other, localhost, u,,test)
+--connection filler
+--let $statement = CREATE MATERIALIZED VIEW mv ENGINE=InnoDB REFRESH MANUAL AS SELECT x.id, COUNT(*) AS n, SUM(y.v) AS s FROM a x JOIN a y ON x.v <= y.v GROUP BY x.id
+--send_eval $statement
+--connection other
+--echo # the user sees the session that fills the view, and its statement
+--let $wait_timeout = 30
+--let $wait_condition = SELECT COUNT(*) = 1 FROM information_schema.processlist WHERE id = $id AND user = 'u' AND host LIKE 'localhost%' AND info LIKE 'INSERT INTO `test`.`mv` %'
+--source include/wait_condition.inc
+--replace_result $id ID
+eval KILL QUERY $id;
+--connection filler
+--error ER_QUERY_INTERRUPTED
+--reap
+--error ER_NO_SUCH_TABLE
+SELECT COUNT(*) FROM mv;
+SELECT CURRENT_USER(), USER();
+SELECT user, host, info FROM information_schema.processlist WHERE id = CONNECTION_ID();
+--connection default
+--disconnect filler
+--disconnect other
+DROP USER u@localhost;
+DROP TABLE a;
+--source include/wait_until_count_sessions.inc

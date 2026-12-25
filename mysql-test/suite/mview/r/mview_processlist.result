@@ -1,0 +1,30 @@
+#
+# The session that fills a materialized view has its user in the process
+# list, and its user can KILL it
+#
+CREATE TABLE a (id INT NOT NULL PRIMARY KEY, v INT NOT NULL) ENGINE=InnoDB;
+INSERT INTO a SELECT seq, seq FROM seq_1_to_5000;
+CREATE USER u@localhost;
+GRANT ALL ON test.* TO u@localhost;
+connect  filler, localhost, u,,test;
+connect  other, localhost, u,,test;
+connection filler;
+CREATE MATERIALIZED VIEW mv ENGINE=InnoDB REFRESH MANUAL AS SELECT x.id, COUNT(*) AS n, SUM(y.v) AS s FROM a x JOIN a y ON x.v <= y.v GROUP BY x.id;
+connection other;
+# the user sees the session that fills the view, and its statement
+KILL QUERY ID;
+connection filler;
+ERROR 70100: Query execution was interrupted
+SELECT COUNT(*) FROM mv;
+ERROR 42S02: Table 'test.mv' doesn't exist
+SELECT CURRENT_USER(), USER();
+CURRENT_USER()	USER()
+u@localhost	u@localhost
+SELECT user, host, info FROM information_schema.processlist WHERE id = CONNECTION_ID();
+user	host	info
+u	localhost	SELECT user, host, info FROM information_schema.processlist WHERE id = CONNECTION_ID()
+connection default;
+disconnect filler;
+disconnect other;
+DROP USER u@localhost;
+DROP TABLE a;

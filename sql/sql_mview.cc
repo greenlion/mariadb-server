@@ -635,7 +635,6 @@ class Internal_session
   THD *m_thd;
   const bool m_maintenance;
   Security_context *m_sctx;
-  Security_context m_internal_sctx;
   const sql_mode_t m_sql_mode;
   const ulonglong m_option_bits;
   const uint m_autocommit;
@@ -660,9 +659,14 @@ public:
     m_time_zone(thd->variables.time_zone),
     m_spcont(thd->spcont)
   {
-    m_internal_sctx.init();
-    m_internal_sctx.skip_grants();
-    thd->security_ctx= &m_internal_sctx;
+    /*
+      It is still the session of the user: they see it in the process list,
+      and can KILL it without the privilege for the sessions of others.
+    */
+    thd->mview_security_ctx= thd->main_security_ctx;
+    thd->mview_security_ctx.master_access= access_t(ALL_KNOWN_ACL);
+    thd->mview_security_ctx.password_expired= false;
+    thd->security_ctx= &thd->mview_security_ctx;
     thd->mview_maintenance= true;
     thd->variables.sql_mode= 0;
     thd->variables.option_bits&= ~(OPTION_BIN_LOG | OPTION_SAFE_UPDATES);

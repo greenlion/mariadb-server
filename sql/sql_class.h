@@ -5104,6 +5104,12 @@ public:
   int commit_whole_transaction_and_close_tables();
   /* The statement may change the tables of materialized views */
   bool mview_maintenance= false;
+  /**
+    The security context of the internal statements for materialized views.
+    It is not on the stack: PROCESSLIST looks at thd->security_ctx without a
+    lock, and may still read it when the statements have ended.
+  */
+  Security_context mview_security_ctx;
   /* The next CREATE TABLE makes a table of a materialized view: its metadata */
   LEX_CUSTRING mview_create_def= {NULL, 0};
   /**
