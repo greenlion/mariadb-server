@@ -136,6 +136,13 @@ struct Mview_def
   uint64_t epoch= 0;
   /// The view was made but never filled completely
   bool unfilled= false;
+  /**
+    The end of the binary log when CREATE or REFRESH filled the view, with the
+    base tables locked: every change of them before it is in the view. The
+    file is without the directory; empty if it is not known.
+  */
+  std::string filled_file;
+  uint64_t filled_pos= 0;
 
   /// The SELECT, for SHOW CREATE
   std::string definition;

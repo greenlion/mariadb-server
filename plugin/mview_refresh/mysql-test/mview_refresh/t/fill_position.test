@@ -1,0 +1,95 @@
+--echo #
+--echo # A view that was filled after a statement changed one of its base tables
+--echo # has the change.  The daemon, which reads the statement in the binary log
+--echo # later, does not refresh the view.
+--echo #
+--source include/have_innodb.inc
+--source include/have_log_bin.inc
+--source include/have_binlog_format_row.inc
+call mtr.add_suppression("MVIEW_REFRESH");
+--source ../include/wait.inc
+
+--echo # the daemon is paused while the tables and the views are made
+SET GLOBAL mview_refresh_enabled = OFF;
+--let $mview_state = paused
+--source ../include/state.inc
+--let $refreshes = query_get_value(SHOW GLOBAL STATUS LIKE 'Mview_refresh_full_refreshes', Value, 1)
+CREATE TABLE d (id INT NOT NULL PRIMARY KEY, name VARCHAR(10)) ENGINE=InnoDB;
+CREATE TABLE f (id INT NOT NULL PRIMARY KEY, d_id INT NOT NULL, v INT NOT NULL) ENGINE=InnoDB;
+INSERT INTO d VALUES (1, 'one'), (2, 'two');
+INSERT INTO f VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30);
+ALTER TABLE f ADD COLUMN w INT NOT NULL DEFAULT 5;
+--let $q_sum = SELECT d.name, SUM(f.v) AS s, COUNT(*) AS n FROM f JOIN d ON f.d_id = d.id GROUP BY d.name
+--let $q_join = SELECT f.id, f.v, f.w, d.name FROM f JOIN d ON f.d_id = d.id
+--let $q_nested = SELECT x.s, COUNT(*) AS n FROM (SELECT d_id, SUM(v) AS s FROM f GROUP BY d_id) x GROUP BY x.s
+eval CREATE MATERIALIZED VIEW mv_sum ENGINE=InnoDB AS $q_sum;
+eval CREATE MATERIALIZED VIEW mv_join ENGINE=InnoDB AS $q_join;
+eval CREATE MATERIALIZED VIEW mv_nested ENGINE=InnoDB AS $q_nested;
+eval CREATE MATERIALIZED VIEW mv_aria ENGINE=Aria AS $q_join;
+--echo # changes after the views were made
+INSERT INTO f VALUES (4, 2, 40, 6);
+UPDATE f SET v = 11 WHERE id = 1;
+SET GLOBAL mview_refresh_enabled = ON;
+--source ../include/fill_position_check.inc
+
+--echo # a statement after the views were filled: they are refreshed
+TRUNCATE TABLE f;
+INSERT INTO f VALUES (7, 1, 70, 8);
+--let $refreshed = 1
+--source ../include/fill_position_check.inc
+--let $refreshed =
+
+--echo # the same, with the views filled between two statements
+SET GLOBAL mview_refresh_enabled = OFF;
+--source ../include/state.inc
+ALTER TABLE f ADD COLUMN x INT;
+REFRESH MATERIALIZED VIEW mv_sum;
+REFRESH MATERIALIZED VIEW mv_join;
+REFRESH MATERIALIZED VIEW mv_nested;
+REFRESH MATERIALIZED VIEW mv_aria;
+TRUNCATE TABLE f;
+INSERT INTO f VALUES (8, 1, 80, 8, 1);
+SET GLOBAL mview_refresh_enabled = ON;
+--let $refreshed = 1
+--source ../include/fill_position_check.inc
+--let $refreshed =
+
+--echo # REFRESH after a statement that the daemon has not read
+SET GLOBAL mview_refresh_enabled = OFF;
+--source ../include/state.inc
+TRUNCATE TABLE f;
+INSERT INTO f VALUES (8, 2, 80, 9, 1), (9, 1, 90, 9, 1);
+REFRESH MATERIALIZED VIEW mv_sum;
+REFRESH MATERIALIZED VIEW mv_join;
+REFRESH MATERIALIZED VIEW mv_nested;
+REFRESH MATERIALIZED VIEW mv_aria;
+INSERT INTO f VALUES (10, 2, 100, 9, 1);
+SET GLOBAL mview_refresh_enabled = ON;
+--source ../include/fill_position_check.inc
+
+--echo # the same in an older file of the binary log
+SET GLOBAL mview_refresh_enabled = OFF;
+--source ../include/state.inc
+TRUNCATE TABLE f;
+FLUSH BINARY LOGS;
+INSERT INTO f VALUES (11, 2, 110, 9, 1);
+REFRESH MATERIALIZED VIEW mv_sum;
+REFRESH MATERIALIZED VIEW mv_join;
+REFRESH MATERIALIZED VIEW mv_nested;
+REFRESH MATERIALIZED VIEW mv_aria;
+INSERT INTO f VALUES (12, 1, 120, 9, 1);
+SET GLOBAL mview_refresh_enabled = ON;
+--source ../include/fill_position_check.inc
+
+--echo # positions from before RESET MASTER are not used
+SET GLOBAL mview_refresh_enabled = OFF;
+--source ../include/state.inc
+RESET MASTER;
+TRUNCATE TABLE f;
+INSERT INTO f VALUES (13, 1, 130, 9, 1);
+SET GLOBAL mview_refresh_enabled = ON;
+--let $refreshed = 1
+--source ../include/fill_position_check.inc
+
+DROP MATERIALIZED VIEW mv_aria, mv_nested, mv_join, mv_sum;
+DROP TABLE f, d;

@@ -503,11 +503,25 @@ struct Table_changes
   }
 };
 
+/** A position in the binary log; file without the directory */
+struct Position
+{
+  std::string file;
+  my_off_t pos= 0;
+  bool operator==(const Position &o) const
+  { return file == o.file && pos == o.pos; }
+  std::string print() const { return file + ":" + std::to_string(pos); }
+};
+
 struct Changes
 {
   std::map<Mview_table_name, Table_changes> tables;
-  /// Tables that were changed without rows that can be used
-  std::set<Mview_table_name> refresh_tables;
+  /**
+    Tables that were changed without rows that can be used, and the end of
+    the last such change in the binary log: a view that was filled after it
+    has it, see Daemon::is_filled_after(). An empty position is not known.
+  */
+  std::map<Mview_table_name, Position> refresh_tables;
   /// Changes that cannot be attributed to tables
   bool refresh_all= false;
   /// DDL in the transaction (CREATE ... SELECT): load the views again
@@ -521,10 +535,16 @@ struct Changes
     return tables.empty() && refresh_tables.empty() && !refresh_all && !reload;
   }
 
-  /** The rows of the table cannot be used, for this reason or another */
-  void refresh_table(const Mview_table_name &name)
+  /**
+    The rows of the table cannot be used, for this reason or another.
+    @param end  the changes of the table up to now are before this position
+  */
+  void refresh_table(const Mview_table_name &name,
+                     const Position &end= Position())
   {
-    refresh_tables.insert(name);
+    auto res= refresh_tables.emplace(name, end);
+    if (!res.second && (end.file.empty() || !res.first->second.file.empty()))
+      res.first->second= end;                   // else it stays unknown
     requests++;
     auto it= tables.find(name);
     if (it != tables.end())
@@ -543,14 +563,17 @@ struct Changes
   }
 
   /** The rows need too much memory: refresh the views instead */
-  void drop_rows()
+  void drop_rows(const Position &end= Position())
   {
     while (!tables.empty())
-      refresh_table(Mview_table_name(tables.begin()->first));
+      refresh_table(Mview_table_name(tables.begin()->first), end);
   }
 
-  /** Append the changes of transaction number trx */
-  void merge(Changes *from, unsigned trx)
+  /**
+    Append the changes of transaction number trx.
+    @param end  the end of the transaction, or empty
+  */
+  void merge(Changes *from, unsigned trx, const Position &end)
   {
     for (auto &entry : from->tables)
     {
@@ -558,7 +581,7 @@ struct Changes
       if (!to.rows.empty() && to.columns != entry.second.columns)
       {
         /* The columns that are decoded changed in between */
-        from->refresh_tables.insert(entry.first);
+        from->refresh_tables[entry.first];
         continue;
       }
       to.columns= entry.second.columns;
@@ -570,22 +593,12 @@ struct Changes
       }
       rows+= entry.second.rows.size();
     }
-    for (const Mview_table_name &name : from->refresh_tables)
-      refresh_table(name);
+    for (const auto &entry : from->refresh_tables)
+      refresh_table(entry.first, end);
     if (from->refresh_all)
       refresh_everything();
     *from= Changes();
   }
-};
-
-/** A position in the binary log; file without the directory */
-struct Position
-{
-  std::string file;
-  my_off_t pos= 0;
-  bool operator==(const Position &o) const
-  { return file == o.file && pos == o.pos; }
-  std::string print() const { return file + ":" + std::to_string(pos); }
 };
 
 /** Complete transactions that are read and not applied */
@@ -596,6 +609,7 @@ struct Batch
   bool reload= false;   ///< Load the views before the batch is applied (DDL)
   bool close= false;    ///< Stop reading and apply now
   bool xa_commit= false;
+  bool has_xa= false;   ///< An XA COMMIT was read, see Daemon::change_end()
   bool has_end= false;
   Position end;         ///< A transaction boundary
   time_t last_commit= 0;
@@ -903,6 +917,14 @@ private:
   int file_ordinal(const std::string &file) const;
   bool is_after(const Position &a, const Position &b) const;
   bool read_view_position(View *view, bool for_update, Sql_error *error);
+  /**
+    The position for Changes::refresh_table() of what was read up to now. Not
+    after XA COMMIT: a view may have been filled after it was written to the
+    binary log and before it was committed in the storage engines.
+  */
+  Position change_end() const
+  { return batch.has_xa ? Position() : reader_position(); }
+  bool is_filled_after(const Mview_def &def, const Position &pos) const;
   bool position_usable(const View &view) const
   { return view.pos_valid && file_ordinal(view.pos.file) >= 0; }
   bool has_new_rows(const View &view) const;
@@ -1884,7 +1906,7 @@ bool Daemon::load_views()
                        table->second.columns == it->second.columns;
     ++it;
     if (!usable)
-      batch.changes.refresh_table(name);
+      batch.changes.refresh_table(name, change_end());
   }
   for (auto it= known.begin(); it != known.end();)
     it= seen.count(it->first) ? std::next(it) : known.erase(it);
@@ -2179,7 +2201,8 @@ void Daemon::add_transaction(Changes *changes, time_t when)
     return;
   batch.reload|= changes->reload;
   batch.close|= changes->reload;
-  batch.changes.merge(changes, (unsigned) batch.trx_ends.size());
+  batch.changes.merge(changes, (unsigned) batch.trx_ends.size(),
+                      change_end());
   batch.trx_ends.push_back(reader_position());
   batch.transactions++;
   if (when)
@@ -2189,7 +2212,7 @@ void Daemon::add_transaction(Changes *changes, time_t when)
     log_message(LOG_NOTE, "the changed rows need more memory than "
                 "mview_refresh_transaction_memory: the materialized views of "
                 "the tables are refreshed instead");
-    batch.changes.drop_rows();
+    batch.changes.drop_rows(change_end());
   }
 }
 
@@ -2388,7 +2411,8 @@ void Daemon::process_query(const Query_log_event *ev)
     {
       if (w1 == "COMMIT")
       {
-        batch.xa_commit|= !entry->second.empty();
+        if (!entry->second.empty())
+          batch.xa_commit= batch.has_xa= true;
         add_transaction(&entry->second, ev->when);
       }
       prepared.erase(entry);
@@ -2450,7 +2474,8 @@ void Daemon::process_query(const Query_log_event *ev)
         !(drop_schema && find_word(query, length, entry.first.first, &at)))
       continue;
     found= true;
-    target.refresh_table(entry.first);
+    /* In a transaction: the end of it, see Changes::merge() */
+    target.refresh_table(entry.first, in_trx ? Position() : change_end());
     if (is_dml || w0 == "TRUNCATE")
       refresh_children(entry.second, &target);
   }
@@ -2478,7 +2503,7 @@ void Daemon::process_query(const Query_log_event *ev)
     batch.close= true;
   }
   log_message(LOG_NOTE, "a statement that changes a table of a materialized "
-              "view was read from the binary log, the view is refreshed: " +
+              "view was read from the binary log: " +
               std::string(query, MY_MIN(length, 200)));
 }
 
@@ -3465,6 +3490,20 @@ bool Daemon::is_after(const Position &a, const Position &b) const
   if (a.file == b.file)
     return a.pos > b.pos;
   return file_ordinal(a.file) > file_ordinal(b.file);
+}
+
+
+/**
+  Does the view have every change of its base tables that is before this
+  position because CREATE or REFRESH filled it later. The views are often
+  created before the daemon has read the statements that made their tables,
+  and it can take long to fill them again.
+*/
+bool Daemon::is_filled_after(const Mview_def &def, const Position &pos) const
+{
+  const Position filled= {def.filled_file, (my_off_t) def.filled_pos};
+  return file_ordinal(filled.file) >= 0 && file_ordinal(pos.file) >= 0 &&
+         !is_after(pos, filled);
 }
 
 
@@ -4645,7 +4684,11 @@ Result Daemon::apply_view(View *view, bool allow_defer, bool *waits)
   auto look= [&](const View &member)
   {
     for (const Mview_table &table : member.def.tables)
-      refresh|= batch.changes.refresh_tables.count({table.db, table.table}) > 0;
+    {
+      auto it= batch.changes.refresh_tables.find({table.db, table.table});
+      refresh|= it != batch.changes.refresh_tables.end() &&
+                !is_filled_after(member.def, it->second);
+    }
   };
   look(*view);
   for (const View *member : view->tree)

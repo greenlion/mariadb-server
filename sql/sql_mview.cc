@@ -285,6 +285,25 @@ std::string serialize(const Mview_def &def)
   return out;
 }
 
+/* The space for the position and the name of the file */
+#define MVIEW_FILLED_SIZE 128
+#define MVIEW_FILLED_TAG "X128:"
+
+/**
+  The field with filled_file and filled_pos. Its size does not depend on the
+  values, so that store_frm_header() can overwrite it.
+*/
+std::string serialize_filled(const Mview_def &def)
+{
+  uchar value[MVIEW_FILLED_SIZE]= {0};
+  if (def.filled_file.size() < sizeof(value) - 8)      // else it is not known
+  {
+    int8store(value, def.filled_pos);
+    memcpy(value + 8, def.filled_file.data(), def.filled_file.size());
+  }
+  return MVIEW_FILLED_TAG + std::string((const char*) value, sizeof(value));
+}
+
 bool deserialize_table(const std::string &record, Mview_table *table)
 {
   Record_reader r(record);
@@ -327,6 +346,13 @@ bool deserialize(const char *str, size_t length, Mview_def *def)
   while (r.next())
   {
     switch (r.tag) {
+    case 'X':
+      if (r.value.size() == MVIEW_FILLED_SIZE)
+      {
+        def->filled_pos= uint8korr(r.value.data());
+        def->filled_file= r.value.c_str() + 8;
+      }
+      break;
     case 'E': def->engine= r.value; break;
     case 'D': def->definition= r.value; break;
     case 'U': def->user_columns.push_back(r.value); break;
@@ -385,12 +411,15 @@ std::string frm_value(Mview_table_kind kind, const Mview_def &def)
   store_header(header, kind, def);
   std::string res((const char*) header, sizeof(header));
   if (kind == MVIEW_VIEW_TABLE)
-    res+= serialize(def);
+    res+= serialize_filled(def) + serialize(def);
   return res;
 }
 
-/** The header in the image of a .frm file; NULL if there is none */
-uchar *find_frm_header(uchar *frm, size_t length)
+/**
+  The header in the image of a .frm file; NULL if there is none
+  @param[out] value_length  of the header and what follows it
+*/
+uchar *find_frm_header(uchar *frm, size_t length, size_t *value_length)
 {
   if (length < FRM_HEADER_SIZE || !is_binary_frm_header(frm))
     return NULL;
@@ -404,6 +433,7 @@ uchar *find_frm_header(uchar *frm, size_t length)
     size_t len= extra2_read_len(&pos, end);
     if (!len || pos + len > end)
       return NULL;
+    *value_length= len;
     if (type == EXTRA2_MVIEW)
       return len < MVIEW_FRM_HEADER_SIZE ? NULL : const_cast<uchar*>(pos);
     pos+= len;
@@ -412,17 +442,17 @@ uchar *find_frm_header(uchar *frm, size_t length)
 }
 
 /**
-  Store the refresh mode, the flags and the epoch of a view. The caller has
-  an exclusive metadata lock on the table.
+  Store the refresh mode, the flags, the epoch and the position of the fill of
+  a view. The caller has an exclusive metadata lock on the table.
 
   The file is replaced with a rename: after a crash it is the old or the new
-  one. The size of the header is fixed, nothing else in the file moves.
+  one. The size of these is fixed, nothing else in the file moves.
 */
 bool store_frm_header(THD *thd, const Mview_def &def)
 {
   char path[FN_REFLEN + 1], file[FN_REFLEN + 1], tmp_file[FN_REFLEN + 1];
   const uchar *frm;
-  size_t length;
+  size_t length, value_length;
   DBUG_ENTER("store_frm_header");
 
   build_table_filename(path, sizeof(path) - 1, def.db.c_str(),
@@ -440,9 +470,15 @@ bool store_frm_header(THD *thd, const Mview_def &def)
     DBUG_RETURN(true);
   }
   bool res= true;
-  if (uchar *header= find_frm_header(const_cast<uchar*>(frm), length))
+  if (uchar *header= find_frm_header(const_cast<uchar*>(frm), length,
+                                     &value_length))
   {
     store_header(header, MVIEW_VIEW_TABLE, def);
+    const std::string filled= serialize_filled(def);
+    uchar *fields= header + MVIEW_FRM_HEADER_SIZE;
+    if (value_length >= MVIEW_FRM_HEADER_SIZE + filled.size() &&
+        !memcmp(fields, STRING_WITH_LEN(MVIEW_FILLED_TAG)))
+      memcpy(fields, filled.data(), filled.size());
     if (!writefile(tmp_file, def.db.c_str(), def.name.c_str(), false, frm,
                    length))
     {
@@ -2207,6 +2243,24 @@ std::string insert_statement(const Mview_def &def)
   return sql;
 }
 
+/** The end of the binary log; an empty file name if there is none */
+void binlog_end(std::string *file, uint64_t *position)
+{
+  file->clear();
+  *position= 0;
+#ifdef HAVE_REPLICATION
+  if (mysql_bin_log.is_open())
+  {
+    LOG_INFO info;
+    if (!mysql_bin_log.get_current_log(&info))
+    {
+      *file= info.log_file_name + dirname_length(info.log_file_name);
+      *position= info.pos;
+    }
+  }
+#endif
+}
+
 /**
   Fill the view. The base tables are locked against changes, so the end of
   the binary log is the position as of which the view is exact.
@@ -2220,18 +2274,8 @@ bool populate(Internal_session *session, const Mview_def &def, bool empty)
   {
     const std::string table= qualified(def.db, def.state_name);
     std::string file;
-    ulonglong position= 0;
-#ifdef HAVE_REPLICATION
-    if (mysql_bin_log.is_open())
-    {
-      LOG_INFO info;
-      if (!mysql_bin_log.get_current_log(&info))
-      {
-        file= info.log_file_name + dirname_length(info.log_file_name);
-        position= info.pos;
-      }
-    }
-#endif
+    uint64_t position;
+    binlog_end(&file, &position);
     if ((!empty && session->run("DELETE FROM " + table)) ||
         session->run("INSERT INTO " + table + " (binlog_file, binlog_pos) "
                      "VALUES (" + string_literal(file) + ", " +
@@ -2468,6 +2512,7 @@ bool create_mview(THD *thd, TABLE_LIST *view, const LEX_CSTRING &engine,
     DBUG_RETURN(finish(thd));
   }
 
+  binlog_end(&common.filled_file, &common.filled_pos);
   std::deque<Mview_def> defs;           // that have their tables
   String_vector definitions;            // of defs, before their expansion
   bool res= false;
@@ -2914,7 +2959,9 @@ Mview_table_kind mview_table_kind(THD *thd, const LEX_CSTRING &db,
   build_table_filename(path, sizeof(path) - 1, db.str, table_name.str, "", 0);
   if (!readfrm(path, &frm, &length))
   {
-    if (const uchar *header= find_frm_header(const_cast<uchar*>(frm), length))
+    size_t value_length;
+    if (const uchar *header= find_frm_header(const_cast<uchar*>(frm), length,
+                                             &value_length))
       kind= (Mview_table_kind) header[0];
   }
   my_free(const_cast<uchar*>(frm));
@@ -3097,9 +3144,14 @@ bool Sql_cmd_refresh_mview::execute(THD *thd)
     DBUG_RETURN(true);
 
   epoch= next_epoch(epoch);
+  std::string filled_file;
+  uint64_t filled_pos;
+  binlog_end(&filled_file, &filled_pos);
   for (Mview_def &def : defs)
   {
     def.epoch= epoch;
+    def.filled_file= filled_file;
+    def.filled_pos= filled_pos;
     def.refresh_mode= defs.back().refresh_mode;
     if (!is_transactional(def) && !def.unfilled)
     {

@@ -48,6 +48,10 @@ enum Mview_table_kind
     1 byte   Mview_refresh_mode
     1 byte   flags
     8 bytes  epoch
+
+  The first field of the Mview_def is Mview_def::filled_file and filled_pos,
+  see serialize_filled(). It is of fixed size as well, and REFRESH rewrites
+  it. The views of older versions do not have it.
 */
 #define MVIEW_FRM_HEADER_SIZE 12
 #define MVIEW_FRM_FORMAT 1
